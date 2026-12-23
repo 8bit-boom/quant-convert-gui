@@ -270,7 +270,15 @@ def _prepare_tensor(f, key: str, arch, qtype, exclude_kw, highprec_kw, exclude_r
     import numpy as np
     import torch
     from gguf import quants
-    from . import kquants
+    from . import ggml_native, kquants
+
+    def encode_python_or_native(data, t):
+        packed = ggml_native.quantize(data, t.name)      # llama.cpp's C encoder, same bytes
+        if packed is not None:
+            return packed
+        if t.name in kquants.SUPPORTED:
+            return kquants.quantize(data, t.name)
+        return quants.quantize(data, t)
 
     tensor = f.get_tensor(key)
 
@@ -304,7 +312,12 @@ def _prepare_tensor(f, key: str, arch, qtype, exclude_kw, highprec_kw, exclude_r
     else:
         data = tensor.numpy()
     try:
-        if this_qtype == gguf.GGMLQuantizationType.Q8_0:
+        native_q8 = None
+        if this_qtype == gguf.GGMLQuantizationType.Q8_0 and os.environ.get("QUANT_GUI_GPU_QUANT") != "1":
+            native_q8 = ggml_native.quantize(data, "Q8_0")
+        if native_q8 is not None:
+            packed = native_q8
+        elif this_qtype == gguf.GGMLQuantizationType.Q8_0:
             # Optional Triton GPU path (opt-in via QUANT_GUI_GPU_QUANT=1);
             # silently falls back to gguf-py's numpy quantize when triton
             # or a CUDA device isn't available. Bit-exact either way.
@@ -315,7 +328,7 @@ def _prepare_tensor(f, key: str, arch, qtype, exclude_kw, highprec_kw, exclude_r
                 raise gguf.QuantError(f"shape {data.shape} not Q8_0-blockable")
         elif this_qtype.name in kquants.SUPPORTED:
             if data.shape[-1] % kquants.QK_K == 0:
-                packed = kquants.quantize(data, this_qtype.name)
+                packed = encode_python_or_native(data, this_qtype)
             else:
                 # same fallback llama-quantize applies: a legacy type whose block (32) fits, else F16
                 fb = gguf.GGMLQuantizationType[KQUANT_FALLBACK[this_qtype.name]]
@@ -323,9 +336,9 @@ def _prepare_tensor(f, key: str, arch, qtype, exclude_kw, highprec_kw, exclude_r
                     raise gguf.QuantError(f"shape {data.shape} not blockable")
                 this_qtype = fb
                 kind = "fallback_legacy"
-                packed = quants.quantize(data, this_qtype)
+                packed = encode_python_or_native(data, this_qtype)
         else:
-            packed = quants.quantize(data, this_qtype)
+            packed = encode_python_or_native(data, this_qtype)
     except (AttributeError, gguf.QuantError):
         # Shape isn't divisible by the quant type's block size (32) -
         # ctq's own presets fall back the same way for shape mismatches.

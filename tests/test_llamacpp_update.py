@@ -119,3 +119,78 @@ def test_update_script_only_upgrades_installed_packages(monkeypatch):
     monkeypatch.setattr(ue.subprocess, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
     assert ue.update_packages()
     assert calls[0][-2:] == ["--upgrade", "gguf"] and "comfy-kitchen" not in calls[0]
+
+
+# --- CUDA builds ----------------------------------------------------------------------------------
+
+def gpu(monkeypatch, toolkit=True, system="Linux", nvidia=True):
+    monkeypatch.setattr(lcpp, "_nvidia_gpu_present", lambda: nvidia)
+    monkeypatch.setattr(lcpp, "_cuda_toolkit", lambda: toolkit)
+    monkeypatch.setattr(lcpp, "_toolchain_available", lambda: True)
+    monkeypatch.setattr(lcpp.platform, "system", lambda: system)
+
+
+@pytest.fixture()
+def builds(monkeypatch, tmp_path):
+    """Records which way binaries were obtained; `fail` lists builds that fail."""
+    log, fail = [], set()
+
+    def source(d, jobs=None, cuda=False):
+        kind = "cuda" if cuda else "cpu"
+        log.append(kind)
+        if kind not in fail:
+            put_binaries(d, kind)
+        yield "__FAIL__:2" if kind in fail else "__OK__"
+
+    def download(d, use_cuda=None):
+        log.append("download")
+        put_binaries(d, "download")
+        yield "__OK__"
+
+    monkeypatch.setattr(lcpp, "_stream_build_from_source", source)
+    monkeypatch.setattr(lcpp, "_stream_download_prebuilt", download)
+    return tmp_path, log, fail
+
+
+def obtain(d, was_prebuilt=False):
+    return list(lcpp._stream_obtain_binaries(d, None, "auto", was_prebuilt))
+
+
+@pytest.mark.parametrize("kw,want", [
+    (dict(), ["cuda"]),
+    (dict(toolkit=False), ["cpu"]),
+    (dict(nvidia=False), ["cpu"]),
+    (dict(system="Windows"), ["cuda"]),
+    (dict(system="Windows", toolkit=False), ["download"]),
+    (dict(system="Windows", nvidia=False), ["cpu"]),
+])
+def test_how_the_tools_are_obtained(monkeypatch, builds, kw, want):
+    d, log, _ = builds
+    gpu(monkeypatch, **kw)
+    obtain(d)
+    assert log == want
+
+
+@pytest.mark.parametrize("system,want", [("Linux", ["cuda", "cpu"]), ("Windows", ["cuda", "download"])])
+def test_a_failed_cuda_build_falls_back(monkeypatch, builds, system, want):
+    d, log, fail = builds
+    gpu(monkeypatch, system=system)
+    fail.add("cuda")
+    events = obtain(d)
+    assert log == want and events[-1] == "__OK__" and "__CUDA_FAILED__" in events
+
+
+def test_cpu_only_build_is_replaced_once_when_cuda_becomes_possible(checkout, monkeypatch):
+    d = checkout["dir"]
+    gpu(monkeypatch, toolkit=False)
+    put_binaries(d, "old")
+    (d / "build" / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=OFF\n")
+    (d / "build" / lcpp.BUILT_MARKER).write_text(lcpp.source_commit(d))
+    assert lcpp.binaries_current(d)                                   # no toolkit: nothing better to do
+    gpu(monkeypatch)
+    assert not lcpp.binaries_current(d)
+    (d / "build" / lcpp.BUILT_MARKER).write_text(lcpp.source_commit(d) + "\n" + lcpp.CUDA_FAILED)
+    assert lcpp.binaries_current(d)                                   # already tried and failed
+    (d / "build" / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=ON\n")
+    (d / "build" / lcpp.BUILT_MARKER).write_text(lcpp.source_commit(d))
+    assert lcpp.binaries_current(d)

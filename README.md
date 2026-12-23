@@ -159,8 +159,13 @@ and 5-bit; `update.bat` upgrades it if installed).
 
 Every eligible layer with a width divisible by 256 gets the format; other
 layers go INT8 and preset/exclude matches stay BF16. Stop & resume works.
+These (and INT4 "pick layers") run on the GPU when there is a usable one
+(Turing or newer). The first GPU layer of a run is compared with the CPU
+result, and the CPU is used if the GPU is worse; a layer that fails on the GPU
+is redone on the CPU. Type `cpu` in "Device override" to force the CPU.
+
 Checked here: ComfyUI's own loader reads and runs the files on CPU. Not checked:
-GPU speed, or image quality.
+anything on a GPU, or image quality.
 
 ## About "W6A8 ConvRot"
 
@@ -433,6 +438,16 @@ this app's), and shells out to its actual tools:
   *our own recipes*, not Unsloth's UD quants (their per-layer recipe is
   unpublished) - use the validate/perplexity step to see whether one
   actually beats a plain size. The input must be the F16/BF16/F32 GGUF.
+- **GPU for llama.cpp**: with an NVIDIA card and the CUDA toolkit (`nvcc`),
+  the llama.cpp tools are compiled with CUDA, so imatrix generation uses the
+  GPU. On Windows without the toolkit the official CUDA binaries are downloaded
+  instead. A CPU-only build made earlier is replaced on the next Setup build
+  step or `update.bat`. If the CUDA build fails, you get the download (Windows)
+  or a CPU build.
+- **Faster GGUF encoding**: when a llama.cpp build is present, GGUF export and
+  the K-quant plan analysis use its C encoders (`ggml`) instead of Python -
+  about 4x faster on a whole Q4_K_M conversion here, with identical files.
+  `QUANT_GUI_NATIVE=0` turns it off.
 - **Target a size** (accordion under step 5): llama.cpp's own
   `--target-size` / `--target-bpw` picks a type for every tensor to reach a
   file size (GiB) or bits per weight. It requires an importance matrix, and a

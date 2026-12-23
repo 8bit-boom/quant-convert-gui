@@ -28,7 +28,7 @@ from typing import Callable
 
 import numpy as np
 
-from . import kquants
+from . import ggml_native, kquants
 
 LADDER = ("Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0")
 BYTES_PER_ELEM = {
@@ -80,7 +80,9 @@ def _roundtrip_sse(x: np.ndarray, qtype: str, threads: int) -> float:
     from gguf import quants
 
     t = gguf.GGMLQuantizationType[qtype]
-    packed = kquants.quantize(x, qtype, threads=threads) if qtype in kquants.SUPPORTED else quants.quantize(x, t)
+    packed = ggml_native.quantize(x, qtype, threads)
+    if packed is None:
+        packed = kquants.quantize(x, qtype, threads=threads) if qtype in kquants.SUPPORTED else quants.quantize(x, t)
     deq = quants.dequantize(packed, t).reshape(x.shape)
     return float(((deq.astype(np.float64) - x) ** 2).sum())
 

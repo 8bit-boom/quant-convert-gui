@@ -1,0 +1,34 @@
+# The C-encoder path needs a real llama.cpp build, which the main test job doesn't have. This runs
+# it on Windows against the official release, unpacked where the app's own downloader puts it.
+name: ggml-windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - quant_gui/ggml_native.py
+      - quant_gui/kquants.py
+      - tests/test_ggml_native.py
+      - .github/workflows/ggml-windows.yml
+
+jobs:
+  real-library:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest numpy gguf
+      - name: Unpack the latest llama.cpp CPU release into llama.cpp/build/bin/Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo ggml-org/llama.cpp --pattern 'llama-*-bin-win-cpu-x64.zip' --output llama.zip
+          mkdir -p llama.cpp/build/bin/Release
+          python -c "import zipfile; zipfile.ZipFile('llama.zip').extractall('llama.cpp/build/bin/Release')"
+      - name: The app finds it, passes its self-check, and loads a copy
+        run: python -c "from quant_gui import ggml_native as g; print(g.description()); assert g.available()"
+      - name: Same output as the Python encoders
+        run: python -m pytest tests/test_ggml_native.py -v -p no:cacheprovider

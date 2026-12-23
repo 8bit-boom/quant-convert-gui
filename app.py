@@ -26,7 +26,7 @@ from quant_gui.gpu_profiles import GPU_PROFILE_BY_KEY, GPU_PROFILES, detect_prof
 from quant_gui.hf import HFUrlError, download as hf_download, download_repo as hf_download_repo, parse_hf_url
 from quant_gui.loop_timing import LoopPhaseTimer
 from quant_gui import llamacpp_backend as lcpp
-from quant_gui import sharded
+from quant_gui import ggml_native, sharded
 from quant_gui import model_card as mc
 from quant_gui import mixed_quant as mq
 from quant_gui import imatrix_hub
@@ -40,7 +40,7 @@ from quant_gui.gguf_inspect import format_inspection, inspect_gguf
 from quant_gui import gguf_edit as ge
 from quant_gui.int4_backend import stream_int4_conversion, stream_install as stream_int4_install
 from quant_gui.int4_backend import is_available as int4_is_available
-from quant_gui.int4_backend import GROUPED_FORMATS
+from quant_gui.int4_backend import GROUPED_FORMATS, resolve_device
 from quant_gui import runner
 from quant_gui.runner import stream_conversion
 from quant_gui.size_estimate import estimate_from_file, estimate_gguf_from_file, estimate_int4_mixed_from_file
@@ -524,7 +524,8 @@ def run_int4_convert(
             output_path=output_path,
         )
 
-    log = f"Converting ({label} via comfy_kitchen, device={device or 'cpu'})\n"
+    device = (device or "").strip() or "auto"     # auto: the GPU when there is a usable one
+    log = f"Converting ({label} via comfy_kitchen, device={resolve_device(device)})\n"
     log += f"  input:  {input_path}\n  output: {output_path}\n"
     if not grouped:
         log += f"  INT4 layers regex: {int4_layers_regex or '(none — no layers go INT4)'}\n"
@@ -545,7 +546,7 @@ def run_int4_convert(
         for item in stream_int4_conversion(
             input_path, output_path, (int4_layers_regex or "").strip() or None,
             preset=preset, exclude_regex=(exclude_layers or "").strip() or None,
-            fallback_int8=int4_fallback_int8, device=(device or "cpu").strip() or "cpu",
+            fallback_int8=int4_fallback_int8, device=device,
             control=control, checkpoint=checkpoint, target=target,
         ):
             kind = item[0]
@@ -563,6 +564,8 @@ def run_int4_convert(
                     f"  {stats.int8_count} layer(s) → INT8 tensorwise (fallback)\n"
                     f"  {stats.kept_count} layer(s) kept at original/BF16 precision\n"
                 )
+                if stats.gpu_note:
+                    log += f"  ⚠️ {stats.gpu_note}\n"
                 if stats.skipped_shape_count:
                     log += (
                         f"  ⚠️ {stats.skipped_shape_count} layer(s) were meant for {label} but their width isn't "
@@ -649,6 +652,7 @@ def run_gguf_convert(
         )
 
     log = f"Converting to GGUF ({gguf_quant_type} via the gguf package)\n"
+    log += f"  encoder: {ggml_native.description()}\n"
     log += f"  input:  {input_path}\n  output: {output_path}\n"
     log += f"  preset: {preset}\n\n"
     if checkpoint is not None and checkpoint.completed_count:
@@ -783,6 +787,7 @@ def run_llamacpp_setup_step(step: str, jobs: str):
 
     for line in stream:
         if line == "__OK__":
+            ggml_native.reset()       # a new build's C encoders are picked up without a restart
             yield log, llamacpp_status_markdown()
         elif line.startswith("__FAIL__"):
             yield log, llamacpp_status_markdown()
@@ -2635,8 +2640,10 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                         with gr.Row():
                             device = gr.Textbox(
                                 label="Device override", placeholder="cuda / cuda:0 / cpu",
-                                info="Where ctq computes the conversion. Never changes the output file's "
-                                "contents - only speed. Learned/AdaRound mode in particular is far slower on CPU.",
+                                info="Where the conversion is computed; ctq picks the GPU by itself when this is empty. "
+                                "Learned/AdaRound mode in particular is far slower on CPU. The comfy-kitchen formats "
+                                "(INT4 pick-layers, W3A8/W4A8/W5A8) also use the GPU when this is empty; type cpu to "
+                                "force the CPU (GPU and CPU rounding may differ very slightly).",
                             )
                             output_dtype = gr.Radio(
                                 ["bfloat16", "float16"], value="bfloat16", label="Output dtype",

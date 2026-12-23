@@ -60,6 +60,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root, for quant_gui.kquants
 from quant_gui import kquants  # noqa: E402  (numpy only)
+from quant_gui import ggml_native  # noqa: E402
 from quant_gui import kquant_plan as kp  # noqa: E402  (numpy + gguf, imported lazily by measure)
 
 # K-quant labels (as listed on Hugging Face) -> the one ggml type they store
@@ -296,6 +297,7 @@ def convert(src: Path, dst: Path, quant: str | None, arch: str = "krea2",
     if file_type is None:
         raise SystemExit(f"this gguf package has no file type for {quant!r}")
     k_threads = max(1, min(8, (os.cpu_count() or 2) - 1))
+    print(f"encoding with {ggml_native.description()}", flush=True)
     if plan is not None:
         names = {rename_diffusers_key(k) if diffusers else k for k in keys}
         hit = sum(1 for n in plan if n in names)
@@ -320,7 +322,12 @@ def convert(src: Path, dst: Path, quant: str | None, arch: str = "krea2",
             data = data.reshape(-1)  # scale_shift_table (6, h) -> [6*h]
         qtype = pick_qtype(name, tuple(data.shape), src_dt, quant, plan)
         tag = qtype.name
-        if qtype.name in kquants.SUPPORTED:
+        native = None
+        if qtype.name in ggml_native.TYPES:           # llama.cpp's C encoder when available, same bytes
+            native = ggml_native.quantize(data.astype(np.float32, copy=False), qtype.name, k_threads)
+        if native is not None:
+            packed = native
+        elif qtype.name in kquants.SUPPORTED:
             packed = kquants.quantize(data.astype(np.float32, copy=False), qtype.name, threads=k_threads)
         else:
             packed = gguf.quants.quantize(

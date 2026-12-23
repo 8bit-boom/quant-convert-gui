@@ -87,6 +87,88 @@ def _quantize_grouped(tensor, key: str, bits: int, format_name: str):
     return tensors, config
 
 
+def resolve_device(device: str | None) -> str:
+    """"auto" (or empty) -> "cuda" on a GPU comfy-kitchen's kernels support (Turing or newer), else "cpu"."""
+    device = (device or "").strip() or "auto"
+    if device != "auto":
+        return device
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.get_device_capability() >= MIN_SM_VERSION:
+            return "cuda"
+    except Exception:  # noqa: BLE001 - a broken CUDA setup just means CPU
+        pass
+    return "cpu"
+
+
+def _encode_primary(tensor, key: str, grouped):
+    """(tensors to write under `key`, quant metadata), computed on `tensor`'s device, returned on the CPU."""
+    if grouped:
+        return _quantize_grouped(tensor, key, *grouped)
+    from comfy_kitchen.tensor.convrot_w4a4 import TensorCoreConvRotW4A4Layout
+
+    qdata, params = TensorCoreConvRotW4A4Layout.quantize(
+        tensor.float(), convrot_groupsize=CONVROT_GROUPSIZE, quant_group_size=INT4_QUANT_GROUPSIZE,
+    )
+    tensors = {key + suffix: t.cpu() for suffix, t in TensorCoreConvRotW4A4Layout.state_dict_tensors(qdata, params).items()}
+    entry = {"format": "convrot_w4a4", "convrot_groupsize": CONVROT_GROUPSIZE, "quant_group_size": INT4_QUANT_GROUPSIZE}
+    return tensors, entry
+
+
+def _weight_error(tensors: dict, key: str, grouped, original) -> float:
+    """Relative error of what was encoded, decoded on the CPU."""
+    base = key[: -len(".weight")] if key.endswith(".weight") else key
+    w = original.float().cpu()
+    if grouped:
+        from comfy_kitchen.tensor.w4a8_int8 import dequantize_w4a8_int8_weight
+
+        back = dequantize_w4a8_int8_weight(
+            tensors[key], tensors[f"{base}.weight_s_rel"], tensors[f"{base}.weight_s_channel"],
+            tensors.get(f"{base}.weight_codebook"), group_size=GROUP_SIZE, convrot_groupsize=CONVROT_GROUPSIZE,
+            output_dtype=w.dtype,
+        )
+    else:
+        from comfy_kitchen.tensor.convrot_w4a4 import dequantize_convrot_w4a4_weight
+
+        scales = next(t for name, t in tensors.items() if name != key and name.endswith("scale"))
+        back = dequantize_convrot_w4a4_weight(tensors[key], scales, CONVROT_GROUPSIZE, INT4_QUANT_GROUPSIZE)
+    return float((back.float() - w).norm() / w.norm().clamp_min(1e-12))
+
+
+class _Encoder:
+    """Encodes layers on the GPU when asked, without trusting it blindly: the first GPU result is
+    compared with the CPU's, and a layer the GPU can't do (e.g. out of memory) is done on the CPU."""
+
+    def __init__(self, device: str, grouped):
+        self.device, self.grouped = device, grouped
+        self.checked = False
+        self.cpu_layers = 0          # layers that had to be redone on the CPU
+        self.note = ""
+
+    def __call__(self, tensor, key: str):
+        if self.device == "cpu":
+            return _encode_primary(tensor, key, self.grouped)
+        try:
+            result = _encode_primary(tensor.to(self.device), key, self.grouped)
+        except Exception as exc:  # noqa: BLE001 - redo this layer on the CPU
+            self.cpu_layers += 1
+            self.note = self.note or f"{key}: GPU failed ({exc}); done on the CPU"
+            return _encode_primary(tensor, key, self.grouped)
+        if self.checked:
+            return result
+        reference = _encode_primary(tensor, key, self.grouped)
+        gpu_error = _weight_error(result[0], key, self.grouped, tensor)
+        cpu_error = _weight_error(reference[0], key, self.grouped, tensor)
+        if gpu_error > cpu_error * 1.25 + 0.01:
+            self.note = (f"the GPU result was worse than the CPU's on {key} ({gpu_error:.3f} vs {cpu_error:.3f}); "
+                         "used the CPU for the whole run")
+            self.device = "cpu"
+            return reference
+        self.checked = True
+        return result
+
+
 def install_hint() -> str:
     return "pip install comfy-kitchen  # https://github.com/Comfy-Org/comfy-kitchen"
 
@@ -133,6 +215,8 @@ class Int4ConvertStats:
     int8_count: int = 0
     kept_count: int = 0
     skipped_shape_count: int = 0
+    device: str = "cpu"
+    gpu_note: str = ""
     int4_layer_names: list[str] = field(default_factory=list)
 
 
@@ -209,10 +293,13 @@ def convert_int4_mixed(
     exclude_re = re.compile(exclude_regex) if exclude_regex else None
 
     stats = Int4ConvertStats()
+    stats.device = resolve_device(device)
+    encoder = _Encoder(stats.device, grouped)
     out_tensors: dict[str, "torch.Tensor"] = {}
     quant_map: dict[str, dict] = {"layers": {}}
 
-    with open_checkpoint(input_path, framework="pt", device=device) as f:
+    # tensors are read into RAM; only the layer being encoded goes to the GPU
+    with open_checkpoint(input_path, framework="pt", device="cpu") as f:
         keys = list(f.keys())
         stats.total = len(keys)
         if checkpoint is not None:
@@ -285,22 +372,8 @@ def convert_int4_mixed(
             quant_entry: dict | None = None
             kind = "kept"
 
-            if int4_shape_ok and grouped:
-                key_tensors, quant_entry = _quantize_grouped(tensor, key, *grouped)
-                stats.int4_count += 1
-                stats.int4_layer_names.append(base_key)
-                kind = "int4"
-            elif int4_shape_ok:
-                qdata, params = TensorCoreConvRotW4A4Layout.quantize(
-                    tensor.float(), convrot_groupsize=CONVROT_GROUPSIZE, quant_group_size=INT4_QUANT_GROUPSIZE,
-                )
-                for suffix, t in TensorCoreConvRotW4A4Layout.state_dict_tensors(qdata, params).items():
-                    key_tensors[key + suffix] = t.cpu()
-                quant_entry = {
-                    "format": "convrot_w4a4",
-                    "convrot_groupsize": CONVROT_GROUPSIZE,
-                    "quant_group_size": INT4_QUANT_GROUPSIZE,
-                }
+            if int4_shape_ok:
+                key_tensors, quant_entry = encoder(tensor, key)
                 stats.int4_count += 1
                 stats.int4_layer_names.append(base_key)
                 kind = "int4"
@@ -327,6 +400,10 @@ def convert_int4_mixed(
                     checkpoint, i, base_key, kind=kind,
                     quant=quant_entry, skipped_shape=skipped_shape,
                 )
+
+    stats.gpu_note = encoder.note
+    if encoder.cpu_layers > 1:
+        stats.gpu_note += f" ({encoder.cpu_layers} layers in all)"
 
     metadata = {"converted_by": f"quant-convert-gui ({'INT4 ConvRot' if target == 'int4' else target.upper()} via comfy_kitchen)"}
     if quant_map["layers"]:

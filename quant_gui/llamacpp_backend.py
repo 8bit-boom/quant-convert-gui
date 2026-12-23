@@ -135,10 +135,40 @@ def binaries_current(llamacpp_dir: Path) -> bool:
     head = source_commit(llamacpp_dir)
     if head is None:
         return True                      # nothing to compare against
+    marker = _read_marker(llamacpp_dir)
+    return marker[:1] == [head] and not gpu_build_missing(llamacpp_dir)
+
+
+# second marker line: a CUDA build was tried and failed, don't keep retrying it
+CUDA_FAILED = "cuda-build-failed"
+
+
+def _read_marker(llamacpp_dir: Path) -> list[str]:
     try:
-        return (llamacpp_dir / "build" / BUILT_MARKER).read_text(encoding="utf-8").strip() == head
+        return (Path(llamacpp_dir) / "build" / BUILT_MARKER).read_text(encoding="utf-8").split()
+    except OSError:
+        return []
+
+
+def _cuda_toolkit() -> bool:
+    """Can this machine compile CUDA code?"""
+    if shutil.which("nvcc"):
+        return True
+    root = os.environ.get("CUDA_PATH")
+    return bool(root) and any((Path(root) / "bin" / n).is_file() for n in ("nvcc", "nvcc.exe"))
+
+
+def gpu_build_missing(llamacpp_dir: Path) -> bool:
+    """True for binaries compiled here without CUDA on a machine that could have a CUDA build
+    (by compiling, or on Windows by downloading one). Downloaded binaries already match the GPU."""
+    build_dir = Path(llamacpp_dir) / "build"
+    try:
+        cache = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
+    if "GGML_CUDA:BOOL=ON" in cache or CUDA_FAILED in _read_marker(llamacpp_dir):
+        return False
+    return _nvidia_gpu_present() and (_cuda_toolkit() or platform.system() == "Windows")
 
 
 def is_cloned(llamacpp_dir: Path) -> bool:
@@ -402,7 +432,9 @@ def stream_build_quantize(llamacpp_dir: Path, jobs: int | None = None, prefer: s
     # downloaded binaries (no CMake cache) are replaced by a download again, not by compiling
     was_prebuilt = had_binaries and not (build_dir / "CMakeCache.txt").exists()
     if had_binaries:
-        yield "The existing binaries are older than the llama.cpp source - replacing them.\n"
+        yield ("The existing llama.cpp tools were built without GPU support - replacing them.\n"
+               if gpu_build_missing(llamacpp_dir) and _read_marker(llamacpp_dir)[:1] == [source_commit(llamacpp_dir)]
+               else "The existing binaries are older than the llama.cpp source - replacing them.\n")
         try:
             shutil.rmtree(old_dir, ignore_errors=True)
             build_dir.rename(old_dir)
@@ -412,17 +444,21 @@ def stream_build_quantize(llamacpp_dir: Path, jobs: int | None = None, prefer: s
             return
 
     result = "__FAIL__:1"
+    cuda_failed = False
     try:
         for event in _stream_obtain_binaries(llamacpp_dir, jobs, prefer, was_prebuilt):
             if event == "__OK__" or event.startswith("__FAIL__"):
                 result = event
+            elif event == "__CUDA_FAILED__":
+                cuda_failed = True
             else:
                 yield event
         if result == "__OK__":
             head = source_commit(llamacpp_dir)
             if head:
                 build_dir.mkdir(parents=True, exist_ok=True)
-                (build_dir / BUILT_MARKER).write_text(head, encoding="utf-8")
+                (build_dir / BUILT_MARKER).write_text(
+                    head + (f"\n{CUDA_FAILED}" if cuda_failed else ""), encoding="utf-8")
     finally:
         # also runs if the caller stops reading: never leave the user without their old tools
         if had_binaries:
@@ -438,12 +474,41 @@ def stream_build_quantize(llamacpp_dir: Path, jobs: int | None = None, prefer: s
 
 def _stream_obtain_binaries(llamacpp_dir: Path, jobs: int | None, prefer: str, was_prebuilt: bool):
     windows = platform.system() == "Windows"
-    if prefer == "source" or (prefer == "auto" and _toolchain_available() and not (windows and was_prebuilt)):
-        yield from _stream_build_from_source(llamacpp_dir, jobs=jobs)
+    gpu = _nvidia_gpu_present()
+    cuda = gpu and _cuda_toolkit()
+    # On Windows the official download includes CUDA; compiling without the toolkit would not.
+    download_instead = windows and (was_prebuilt or (gpu and not cuda))
+    if prefer == "source" or (prefer == "auto" and _toolchain_available() and not download_instead):
+        if not cuda:
+            if gpu:
+                yield ("No CUDA toolkit (nvcc) found - building without GPU support, so imatrix generation "
+                       "runs on the CPU. Install the CUDA toolkit and run this again to change that.\n")
+            yield from _stream_build_from_source(llamacpp_dir, jobs=jobs)
+            return
+        yield "NVIDIA GPU and CUDA toolkit found - building with CUDA (this takes a while).\n"
+        result = "__FAIL__:1"
+        for event in _stream_build_from_source(llamacpp_dir, jobs=jobs, cuda=True):
+            if event == "__OK__" or event.startswith("__FAIL__"):
+                result = event
+            else:
+                yield event
+        if result == "__OK__":
+            yield result
+            return
+        yield "__CUDA_FAILED__"
+        shutil.rmtree(llamacpp_dir / "build", ignore_errors=True)    # a half-configured CUDA build
+        if windows and prefer == "auto":
+            yield "\nThe CUDA build failed - downloading the official CUDA binaries instead.\n"
+            yield from _stream_download_prebuilt(llamacpp_dir)
+        else:
+            yield "\nThe CUDA build failed - building without GPU support instead.\n"
+            yield from _stream_build_from_source(llamacpp_dir, jobs=jobs)
         return
     if windows:
-        yield "No cmake/C++ toolchain found - downloading official prebuilt binaries instead.\n"
-        yield "(Set one up and use prefer='source' to compile from source.)\n"
+        yield ("Downloading the official prebuilt binaries (CUDA build when an NVIDIA GPU is present).\n"
+               if gpu else "No cmake/C++ toolchain found - downloading official prebuilt binaries instead.\n")
+        yield "(Set up cmake, a compiler and the CUDA toolkit and use prefer='source' to compile instead.)\n" if gpu else \
+              "(Set one up and use prefer='source' to compile from source.)\n"
         yield from _stream_download_prebuilt(llamacpp_dir)
         return
     yield (
@@ -612,14 +677,15 @@ def _stream_download_prebuilt(llamacpp_dir: Path, use_cuda: bool | None = None):
     yield "__OK__"
 
 
-def _stream_build_from_source(llamacpp_dir: Path, jobs: int | None = None):
+def _stream_build_from_source(llamacpp_dir: Path, jobs: int | None = None, cuda: bool = False):
     """Compile llama-quantize + llama-imatrix from source (cmake path)."""
     build_dir = llamacpp_dir / "build"
     jobs = jobs or (os.cpu_count() or 4)
 
     r = _ProcResult()
     yield from _run_streamed(
-        ["cmake", "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF"],
+        ["cmake", "-B", str(build_dir), "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=OFF",
+         f"-DGGML_CUDA={'ON' if cuda else 'OFF'}"],
         cwd=str(llamacpp_dir), result=r,
     )
     if r.returncode != 0:
