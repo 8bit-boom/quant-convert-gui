@@ -3278,15 +3278,21 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
     )
 
     def krea2_group_visibility(label: str):
-        return gr.update(visible=LABEL_TO_PRESET.get(label, "none") == "krea2")
+        preset = LABEL_TO_PRESET.get(label, "none")
+        # "Smallest" is the krea2 profile that sets the preset to "none". Leave the buttons as they
+        # are for "none", or clicking it would hide them with no way back to the other profiles.
+        if preset == "none":
+            return gr.update()
+        return gr.update(visible=preset == "krea2")
 
     krea2_profile_outputs = [custom_layers, custom_type, custom_scaling_mode, custom_convrot, preset_dd]
 
     def krea2_balanced():
-        return "", "none", "none", False, gr.update()
+        # also restores the preset, which "Smallest" sets to "none"
+        return "", "none", "none", False, PRESET_LABELS["krea2"]
 
     def krea2_compact():
-        return preset_highprec_regex("krea2") or "", "int8", "row", False, gr.update()
+        return preset_highprec_regex("krea2") or "", "int8", "row", False, PRESET_LABELS["krea2"]
 
     def krea2_smallest():
         return "", "none", "none", False, PRESET_LABELS["none"]
