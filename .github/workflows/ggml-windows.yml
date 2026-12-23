@@ -8,6 +8,7 @@ on:
     paths:
       - quant_gui/ggml_native.py
       - quant_gui/kquants.py
+      - quant_gui/llamacpp_backend.py
       - tests/test_ggml_native.py
       - .github/workflows/ggml-windows.yml
 
@@ -20,27 +21,26 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest numpy gguf
-      - name: Unpack a recent llama.cpp CPU release into llama.cpp/build/bin/Release
+      - name: The app's own download gets working tools (the path Setup and update.bat use)
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           cat > fetch.py <<'PY'
-          import json, os, subprocess, urllib.request, zipfile
-          api = lambda path: json.loads(subprocess.check_output(["gh", "api", path]))
-          latest = api("repos/ggml-org/llama.cpp/releases/latest")
-          names = [a["name"] for a in latest["assets"]]
-          print("releases/latest is", latest["tag_name"], "with", len(names), "assets:", [n for n in names if "win" in n][:6])
-          for release in api("repos/ggml-org/llama.cpp/releases?per_page=30"):
-              hit = [a for a in release["assets"] if a["name"].endswith("-bin-win-cpu-x64.zip")]
-              if hit:
-                  print("using", release["tag_name"], hit[0]["name"])
-                  urllib.request.urlretrieve(hit[0]["browser_download_url"], "llama.zip")
-                  os.makedirs("llama.cpp/build/bin/Release", exist_ok=True)
-                  zipfile.ZipFile("llama.zip").extractall("llama.cpp/build/bin/Release")
+          import json, urllib.request
+          from pathlib import Path
+          from quant_gui import llamacpp_backend as lcpp
+          last = None
+          for event in lcpp._stream_download_prebuilt(Path("llama.cpp"), use_cuda=False):
+              print(event, end="")
+              last = event
+          assert last == "__OK__", last
+          with urllib.request.urlopen("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30") as r:
+              releases = json.load(r)
+          for release in releases:
+              picked = lcpp.choose_prebuilt_assets([a["name"] for a in release["assets"]], use_cuda=True)
+              if picked:
+                  print("\nwith an NVIDIA card it would download:", release["tag_name"], picked)
+                  assert picked["cudart"], "no CUDA build found"
                   break
-          else:
-              raise SystemExit("no recent release has a Windows CPU zip")
           PY
           python fetch.py
       - name: The app finds it, passes its self-check, and loads a copy

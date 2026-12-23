@@ -194,3 +194,36 @@ def test_cpu_only_build_is_replaced_once_when_cuda_becomes_possible(checkout, mo
     (d / "build" / "CMakeCache.txt").write_text("GGML_CUDA:BOOL=ON\n")
     (d / "build" / lcpp.BUILT_MARKER).write_text(lcpp.source_commit(d))
     assert lcpp.binaries_current(d)
+
+
+# --- prebuilt download: which release -------------------------------------------------------------
+
+@pytest.mark.parametrize("use_cuda", [False, True])
+def test_download_skips_releases_without_windows_builds(monkeypatch, tmp_path, use_cuda):
+    """llama.cpp's "latest" release can carry no binaries at all (v1.2.0 did)."""
+    import io
+    import json
+    import urllib.request
+
+    def asset(name):
+        return {"name": name, "browser_download_url": f"https://example.invalid/{name}"}
+
+    releases = [
+        {"tag_name": "v1.2.0", "assets": [asset("source.tar.gz")]},
+        {"tag_name": "b100", "assets": [asset("llama-b100-bin-win-cpu-x64.zip"),
+                                        asset("llama-b100-bin-win-cuda-12.4-x64.zip"),
+                                        asset("cudart-llama-bin-win-cuda-12.4-x64.zip")]},
+    ]
+    asked = []
+
+    def fake_urlopen(url, timeout=0):
+        asked.append(url)
+        if url.endswith("?per_page=30"):
+            return io.BytesIO(json.dumps(releases).encode())
+        raise OSError("stop here: the release has been chosen")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(lcpp, "local_build_tag", lambda d: None)
+    log = "".join(lcpp._stream_download_prebuilt(tmp_path, use_cuda=use_cuda))
+    assert "Release b100" in log and asked[-1].startswith("https://example.invalid/llama-b100-bin-win-")
+    assert ("cuda" in asked[-1]) is use_cuda

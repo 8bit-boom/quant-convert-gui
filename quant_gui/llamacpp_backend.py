@@ -588,16 +588,26 @@ def _stream_download_prebuilt(llamacpp_dir: Path, use_cuda: bool | None = None):
             yield f"Found GitHub release {tag} matching this clone.\n"
         except Exception:  # noqa: BLE001 - fall through to latest release
             release = None
+    if release is not None and choose_prebuilt_assets([a["name"] for a in release.get("assets", [])], use_cuda) is None:
+        release = None
     if release is None:
         yield (
-            f"No GitHub release for tag {tag!r} (or unreachable) - using the latest release; "
+            f"No usable GitHub release for tag {tag!r} - using the newest release with Windows builds; "
             "binaries may be a bit newer than the cloned scripts.\n"
         )
         try:
-            with urllib.request.urlopen(f"{api}/latest", timeout=30) as r:
-                release = json.loads(r.read().decode("utf-8"))
+            # not /releases/latest: that can be a release without any binaries
+            with urllib.request.urlopen(f"{api}?per_page=30", timeout=30) as r:
+                recent = json.loads(r.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             yield f"Couldn't reach GitHub releases: {exc}\n"
+            yield "__FAIL__:1"
+            return
+        release = next(
+            (x for x in recent if choose_prebuilt_assets([a["name"] for a in x.get("assets", [])], use_cuda)), None,
+        )
+        if release is None:
+            yield "No recent llama.cpp release has Windows x64 binaries to download.\n"
             yield "__FAIL__:1"
             return
 
