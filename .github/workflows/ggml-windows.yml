@@ -20,14 +20,29 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest numpy gguf
-      - name: Unpack the latest llama.cpp CPU release into llama.cpp/build/bin/Release
+      - name: Unpack a recent llama.cpp CPU release into llama.cpp/build/bin/Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo ggml-org/llama.cpp --pattern 'llama-*-bin-win-cpu-x64.zip' --output llama.zip
-          mkdir -p llama.cpp/build/bin/Release
-          python -c "import zipfile; zipfile.ZipFile('llama.zip').extractall('llama.cpp/build/bin/Release')"
+          cat > fetch.py <<'PY'
+          import json, os, subprocess, urllib.request, zipfile
+          api = lambda path: json.loads(subprocess.check_output(["gh", "api", path]))
+          latest = api("repos/ggml-org/llama.cpp/releases/latest")
+          names = [a["name"] for a in latest["assets"]]
+          print("releases/latest is", latest["tag_name"], "with", len(names), "assets:", [n for n in names if "win" in n][:6])
+          for release in api("repos/ggml-org/llama.cpp/releases?per_page=30"):
+              hit = [a for a in release["assets"] if a["name"].endswith("-bin-win-cpu-x64.zip")]
+              if hit:
+                  print("using", release["tag_name"], hit[0]["name"])
+                  urllib.request.urlretrieve(hit[0]["browser_download_url"], "llama.zip")
+                  os.makedirs("llama.cpp/build/bin/Release", exist_ok=True)
+                  zipfile.ZipFile("llama.zip").extractall("llama.cpp/build/bin/Release")
+                  break
+          else:
+              raise SystemExit("no recent release has a Windows CPU zip")
+          PY
+          python fetch.py
       - name: The app finds it, passes its self-check, and loads a copy
         run: python -c "from quant_gui import ggml_native as g; print(g.description()); assert g.available()"
       - name: Same output as the Python encoders
