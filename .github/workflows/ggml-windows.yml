@@ -42,7 +42,7 @@ jobs:
                   assert picked["cudart"], "no CUDA build found"
                   break
           PY
-          python fetch.py
+          PYTHONIOENCODING=utf-8 python fetch.py
       - name: The app finds it, passes its self-check, and loads a copy
         run: python -c "from quant_gui import ggml_native as g; print(g.description()); assert g.available()"
       - name: Same output as the Python encoders
