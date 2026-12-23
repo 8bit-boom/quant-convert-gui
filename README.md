@@ -142,6 +142,26 @@ benchmark is run, and the card says so), or a guessed license - a quantized
 file inherits its base model's license, so the card tells you to check it and
 add the `license:` field yourself. The output file is never uploaded by the app.
 
+## About "W6A8 ConvRot"
+
+6-bit ConvRot weights that run through INT8 math (ComfyUI's `w6a8_int8`),
+made by `ctq --w6a8`. It needs `convert_to_quant` 1.4.0 or newer (`update.bat`
+installs it) and a ComfyUI recent enough to know the format (0.39 and later
+have it) with its `comfy-kitchen`.
+
+- **Which layers get it:** a 2-D layer whose width is a multiple of 256 gets
+  W6A8; a multiple of 64 falls back to INT8 ConvRot-64; any other width is left
+  as it was. Model presets and the exclude regex apply as usual.
+- **Size:** about 0.81 bytes per weight on W6A8 layers, against about 1 for INT8.
+- **Error:** on random weights, about 2% relative weight error, against 0.7% for
+  INT8 rowwise and 14% for INT4. Image quality has not been compared.
+- **Pause/resume:** not for plain W6A8 (`ctq` ignores its checkpoint options on
+  that path, so the app does not pass them; Stop ends the run). Runs with custom
+  or fallback layers can resume.
+
+Checked here: conversions through the app, decoding with `comfy-kitchen`'s own
+dequantizer. Not checked: loading in ComfyUI, or running on a GPU.
+
 ## About "INT4 ConvRot"
 
 Real INT4/W4A4 ConvRot models exist and are in use — e.g.

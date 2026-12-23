@@ -86,6 +86,7 @@ if _initial_gpu_quant:
 FORMAT_CHOICES = [
     ("INT8 — ConvRot (recommended, matches Kroma-Quant *-int8-convrot* files)", "int8_convrot"),
     ("INT8 — mixed precision (row/block/tensor scaling, no rotation)", "int8_plain"),
+    ("W6A8 ConvRot — 6-bit weights, INT8 math (new; needs a recent ComfyUI)", "w6a8"),
     ("FP8 (E4M3) — Ada / Hopper+ GPUs only", "fp8"),
     ("NVFP4 — 4-bit, closest available today (Blackwell GPUs only)", "nvfp4"),
     ("MXFP8 — Blackwell GPUs only", "mxfp8"),
@@ -167,6 +168,13 @@ FORMAT_HELP = {
         "Pair it with a model preset below to keep sensitive layers (norms, embeddings, modulation) in "
         "BF16 while the rest goes to INT8: this is the 'mixed precision INT8' style used by repos like "
         "PotatoForge/Kroma-INT8-Quants."
+    ),
+    "w6a8": (
+        "6-bit weights with ConvRot, run through INT8 math: between INT8 and INT4 in size (about 80% of an "
+        "INT8 file for the layers it covers). Only layers whose width is a multiple of 256 get W6A8; a "
+        "multiple of 64 falls back to INT8 ConvRot-64 and anything else is left as it was. Needs a recent "
+        "ComfyUI and comfy-kitchen to load. Plain W6A8 cannot pause and resume: Stop ends the run. New "
+        "here - not yet compared for image quality."
     ),
     "fp8": (
         "8-bit float. Needs an Ada/Hopper/Blackwell NVIDIA GPU (compute capability >= 8.9) — "
@@ -1780,6 +1788,15 @@ def run_convert(
         yield f"Can't build a valid command: {exc}", None, ""
         return
 
+    if opts.quant_format == "w6a8" and not runner.ctq_supports_w6a8((python_exe or "").strip() or None):
+        yield (
+            "The installed ctq has no W6A8 support — run update.bat, or:\n"
+            "  pip install --upgrade git+https://github.com/8bit-boom/convert_to_quant@main",
+            None,
+            "",
+        )
+        return
+
     if opts.uses_perf_flags and not runner.ctq_supports_perf_flags((python_exe or "").strip() or None):
         yield (
             "The installed ctq doesn't support the GPU speed flags — update it with:\n"
@@ -1806,7 +1823,8 @@ def run_convert(
     # (terminate + session snapshot that restarts from the beginning).
     native_cp_dir = None
     stop_file = None
-    if save_progress and runner.ctq_supports_checkpoints((python_exe or "").strip() or None):
+    if (save_progress and opts.supports_native_resume
+            and runner.ctq_supports_checkpoints((python_exe or "").strip() or None)):
         native_cp_dir = CHECKPOINT_ROOT / f"ctq-native-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
         stop_file = native_cp_dir / "stop.request"
         native_cp_dir.mkdir(parents=True, exist_ok=True)
@@ -1852,7 +1870,8 @@ def run_convert(
                     log += f"Output: {result_path}\n"
                     log += _write_model_card(
                         kind="ctq", output_path=result_path, source=input_path, command=format_command(opts),
-                        quant_label=f"{opts.quant_format.upper()}" + (" ConvRot" if opts.convrot else "") + f" ({opts.scaling_mode}-wise scaling)",
+                        quant_label="W6A8 ConvRot" if opts.quant_format == "w6a8" else (
+                            f"{opts.quant_format.upper()}" + (" ConvRot" if opts.convrot else "") + f" ({opts.scaling_mode}-wise scaling)"),
                         settings=[("Preset", opts.preset), ("ConvRot group size", opts.convrot_group_size if opts.convrot else ""),
                                   ("Mode", "simple" if opts.simple else "learned rounding"),
                                   ("Kept at full precision (regex)", opts.exclude_layers or ""),

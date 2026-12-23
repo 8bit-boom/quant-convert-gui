@@ -376,3 +376,23 @@ def stream_conversion(
         yield "__CTQ_OK__"
     else:
         yield f"__CTQ_FAIL__:{code}"
+
+
+def ctq_supports_w6a8(python_executable: str | None = None) -> bool:
+    """True when the ctq we would launch has --w6a8 (added upstream in 1.4.0). Not cached: the user
+    may run update.bat while the app is open."""
+    key = (python_executable or "").strip() or None
+    module = "convert_to_quant.formats.w6a8_conversion"
+    try:
+        if key is None:
+            if _has_convert_to_quant(None):
+                return importlib.util.find_spec(module) is not None
+            ctq_path = shutil.which("ctq")
+            if not ctq_path:
+                return False
+            result = subprocess.run([ctq_path, "--help"], capture_output=True, text=True, timeout=180)
+            return "--w6a8" in (result.stdout or "")
+        result = subprocess.run([key, "-c", f"import {module}"], capture_output=True, timeout=60)
+        return result.returncode == 0
+    except (OSError, ImportError, subprocess.TimeoutExpired):
+        return False

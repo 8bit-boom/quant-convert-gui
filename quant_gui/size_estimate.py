@@ -38,6 +38,9 @@ FORMAT_SCALE_OVERHEAD = {"fp8": 0.01, "int8": 0.01, "mxfp8": 0.03, "nvfp4": 0.08
 
 MIN_QUANTIZABLE_DIM = 8
 
+# W6A8: 6-bit weights (0.75 B) + one fp8 scale per 16 values (1/16 B), plus one fp32 scale per row.
+W6A8_BYTES_PER_ELEM = 0.75 + 1 / 16
+
 
 class SafetensorsHeaderError(ValueError):
     pass
@@ -151,6 +154,17 @@ def estimate_output_size(tensors: list[TensorHeader], opts: ConvertOptions) -> S
             chosen_format = opts.quant_format
         else:
             chosen_format = None
+
+        if chosen_format == "w6a8":
+            # ctq: W6A8 needs a row width divisible by 256; a multiple of 64 falls back to INT8
+            # ConvRot-64; any other width keeps the original tensor.
+            width = t.shape[1] if len(t.shape) == 2 else 0
+            if width and width % 256 == 0:
+                dtype_size = DTYPE_BYTES.get(t.dtype, 4)
+                estimated_total += int(t.nbytes / dtype_size * W6A8_BYTES_PER_ELEM) + 4 * t.shape[0]
+                quantized += 1
+                continue
+            chosen_format = "int8" if width and width % 64 == 0 else None
 
         if chosen_format and chosen_format in FORMAT_BYTES_PER_ELEM:
             dtype_size = DTYPE_BYTES.get(t.dtype, 4)
