@@ -240,11 +240,11 @@ def test_stream_build_quantize_noop_when_binaries_present():
     """On machines with the real toolchain installed the 'already present'
     fast path is covered by the suite run itself; everywhere else this
     skips."""
-    from quant_gui.llamacpp_backend import is_imatrix_built, is_quantize_built
+    from quant_gui.llamacpp_backend import binaries_current
 
     llamacpp_dir = Path(__file__).resolve().parent.parent / "llama.cpp"
-    if not (is_cloned(llamacpp_dir) and is_quantize_built(llamacpp_dir) and is_imatrix_built(llamacpp_dir)):
-        pytest.skip("local llama.cpp binaries not installed")
+    if not (is_cloned(llamacpp_dir) and binaries_current(llamacpp_dir)):
+        pytest.skip("local llama.cpp binaries not installed or older than the source")
     events = list(stream_build_quantize(llamacpp_dir))
     assert events[-1] == "__OK__"
     assert any("already present" in e for e in events)

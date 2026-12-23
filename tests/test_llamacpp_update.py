@@ -1,0 +1,121 @@
+"""Updating llama.cpp: binaries older than the source are replaced, and never lost if that fails."""
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+
+import pytest
+
+from quant_gui import llamacpp_backend as lcpp
+
+
+def git(cwd, *args):
+    subprocess.run(["git", "-C", str(cwd), "-c", "user.email=t@t", "-c", "user.name=t", *args],
+                   check=True, capture_output=True)
+
+
+def commit(repo, text):
+    (repo / "convert_hf_to_gguf.py").write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", text)
+
+
+def put_binaries(d, text):
+    (d / "build" / "bin").mkdir(parents=True, exist_ok=True)
+    for name in ("llama-quantize", "llama-imatrix"):
+        (d / "build" / "bin" / name).write_text(text)
+
+
+def quantize_text(d):
+    return (d / "build" / "bin" / "llama-quantize").read_text()
+
+
+@pytest.fixture()
+def checkout(tmp_path, monkeypatch):
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    git(upstream, "init", "-q")
+    commit(upstream, "one")
+    d = tmp_path / "llama.cpp"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", upstream.as_uri(), str(d)], check=True)
+    state = {"dir": d, "upstream": upstream, "builds": 0, "result": "__OK__"}
+
+    def fake_obtain(llamacpp_dir, jobs, prefer, was_prebuilt):
+        state["builds"] += 1
+        state["was_prebuilt"] = was_prebuilt
+        if state["result"] == "__OK__":
+            put_binaries(llamacpp_dir, "new")
+        yield "building\n"
+        yield state["result"]
+
+    monkeypatch.setattr(lcpp, "_stream_obtain_binaries", fake_obtain)
+    return state
+
+
+def test_binaries_without_a_marker_are_replaced_then_left_alone(checkout):
+    d = checkout["dir"]
+    put_binaries(d, "old")
+    assert not lcpp.binaries_current(d)
+    assert list(lcpp.stream_build_quantize(d))[-1] == "__OK__"
+    assert quantize_text(d) == "new" and lcpp.binaries_current(d) and not (d / "build.old").exists()
+    assert "already present" in "".join(lcpp.stream_build_quantize(d))
+    assert checkout["builds"] == 1
+
+
+@pytest.mark.parametrize("cmake_cache,prebuilt", [(False, True), (True, False)])
+def test_downloaded_and_compiled_binaries_are_told_apart(checkout, cmake_cache, prebuilt):
+    d = checkout["dir"]
+    put_binaries(d, "old")
+    if cmake_cache:
+        (d / "build" / "CMakeCache.txt").write_text("x")
+    list(lcpp.stream_build_quantize(d))
+    assert checkout["was_prebuilt"] is prebuilt
+
+
+def test_failed_rebuild_keeps_the_old_binaries(checkout):
+    d = checkout["dir"]
+    put_binaries(d, "old")
+    checkout["result"] = "__FAIL__:2"
+    log = list(lcpp.stream_build_quantize(d))
+    assert log[-1] == "__FAIL__:2" and "Kept the previous binaries.\n" in log
+    assert quantize_text(d) == "old" and not (d / "build.old").exists()
+
+
+def test_interrupted_rebuild_keeps_the_old_binaries(checkout):
+    d = checkout["dir"]
+    put_binaries(d, "old")
+    stream = lcpp.stream_build_quantize(d)
+    for line in stream:
+        if line == "building\n":
+            break
+    stream.close()
+    assert quantize_text(d) == "old"
+
+
+def test_update_pulls_and_rebuilds(checkout):
+    d = checkout["dir"]
+    put_binaries(d, "old")
+    list(lcpp.stream_build_quantize(d))
+    commit(checkout["upstream"], "two")
+    assert list(lcpp.stream_update_llamacpp(d))[-1] == "__OK__"
+    assert (d / "convert_hf_to_gguf.py").read_text() == "two"
+    assert checkout["builds"] == 2 and lcpp.binaries_current(d)
+    assert list(lcpp.stream_update_llamacpp(d))[-1] == "__OK__" and checkout["builds"] == 2    # nothing new
+
+
+def test_update_adds_nothing_that_was_not_set_up(checkout, tmp_path):
+    assert list(lcpp.stream_update_llamacpp(tmp_path / "absent"))[-1] == "__OK__"
+    assert list(lcpp.stream_update_llamacpp(checkout["dir"]))[-1] == "__OK__"      # cloned, never built
+    assert checkout["builds"] == 0 and not (checkout["dir"] / "build").exists()
+
+
+def test_update_script_only_upgrades_installed_packages(monkeypatch):
+    import update_extras as ue
+
+    calls = []
+    monkeypatch.setattr(ue, "installed", lambda n: n == "gguf")
+    monkeypatch.setattr(ue.subprocess, "run", lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    assert ue.update_packages()
+    assert calls[0][-2:] == ["--upgrade", "gguf"] and "comfy-kitchen" not in calls[0]

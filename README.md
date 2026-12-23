@@ -616,9 +616,14 @@ installed.
 Once installed, use `run.bat` (Windows) / `run.sh` (Linux/Mac) to start the
 app without reinstalling anything, and `update.bat` / `update.sh` to pull
 the latest code (if you cloned via git) and upgrade the GUI's own
-dependencies (gradio, huggingface_hub, convert-to-quant, scipy). PyTorch and
-Triton aren't touched by update — they're large GPU-specific downloads;
-re-run install if you want a newer CUDA build.
+dependencies (gradio, huggingface_hub, convert-to-quant, scipy). It then
+updates whatever else you have already set up, and nothing you haven't:
+`comfy-kitchen`, `gguf`, and llama.cpp (source, its Python packages, and
+`llama-quantize`/`llama-imatrix` whenever they are older than the source - the
+old ones are kept if the new build or download fails). Rebuilding llama.cpp
+can take a while; close the app first. PyTorch and Triton aren't touched by
+update — they're large GPU-specific downloads; re-run install if you want a
+newer CUDA build.
 
 <details>
 <summary>What the installer actually detects</summary>

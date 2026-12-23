@@ -41,6 +41,19 @@ if not %errorlevel%==0 (
 )
 
 echo.
+echo Updating optional packages and llama.cpp (only what you already set up)...
+echo (Rebuilding llama.cpp can take a while. Close the app first.)
+"%~dp0.venv\Scripts\python.exe" "%~dp0tools\update_extras.py"
+if errorlevel 1 (
+    echo.
+    echo ============================================================
+    echo  Some updates failed - see the messages above.
+    echo ============================================================
+    pause
+    exit /b 1
+)
+
+echo.
 echo ============================================================
 echo  Update complete.
 echo ============================================================

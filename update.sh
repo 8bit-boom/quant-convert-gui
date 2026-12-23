@@ -26,7 +26,12 @@ if [ ! -f ".venv/bin/python" ]; then
 fi
 
 echo "Upgrading GUI dependencies (gradio, huggingface_hub, convert-to-quant, scipy)..."
-.venv/bin/python -m pip install --upgrade -r requirements.txt
+.venv/bin/python -m pip install --upgrade -r requirements.txt || { echo "Dependency upgrade failed - see the error above."; exit 1; }
+
+echo
+echo "Updating optional packages and llama.cpp (only what you already set up)..."
+echo "(Rebuilding llama.cpp can take a while. Close the app first.)"
+.venv/bin/python tools/update_extras.py || { echo "Some updates failed - see the messages above."; exit 1; }
 
 echo
 echo "============================================================"

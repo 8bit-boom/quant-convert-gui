@@ -110,6 +110,37 @@ def _imatrix_binary(llamacpp_dir: Path) -> Path | None:
     return _find_binary(llamacpp_dir, "llama-imatrix")
 
 
+# Written after a successful build/download: which source commit the binaries belong to.
+BUILT_MARKER = ".built-commit"
+
+
+def source_commit(llamacpp_dir: Path) -> str | None:
+    """HEAD of the llama.cpp checkout, or None when it isn't its own git checkout."""
+    if not (Path(llamacpp_dir) / ".git").exists():
+        return None
+    try:
+        r = subprocess.run(["git", "-C", str(llamacpp_dir), "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def binaries_current(llamacpp_dir: Path) -> bool:
+    """True when llama-quantize and llama-imatrix exist and match the checked-out source.
+    Binaries from before the marker existed count as out of date."""
+    llamacpp_dir = Path(llamacpp_dir)
+    if _quantize_binary(llamacpp_dir) is None or _imatrix_binary(llamacpp_dir) is None:
+        return False
+    head = source_commit(llamacpp_dir)
+    if head is None:
+        return True                      # nothing to compare against
+    try:
+        return (llamacpp_dir / "build" / BUILT_MARKER).read_text(encoding="utf-8").strip() == head
+    except OSError:
+        return False
+
+
 def is_cloned(llamacpp_dir: Path) -> bool:
     return (llamacpp_dir / "convert_hf_to_gguf.py").is_file()
 
@@ -264,6 +295,37 @@ def stream_clone_or_update(llamacpp_dir: Path, repo_url: str = LLAMACPP_REPO_URL
     yield "__OK__" if r.returncode == 0 else f"__FAIL__:{r.returncode}"
 
 
+def stream_update_llamacpp(llamacpp_dir: Path):
+    """What update.bat runs for an existing llama.cpp: pull, refresh its Python packages if the
+    source changed, and replace binaries that don't match the source. Only what was already set up
+    is updated."""
+    llamacpp_dir = Path(llamacpp_dir)
+    if not is_cloned(llamacpp_dir):
+        yield "llama.cpp isn't set up - skipping.\n"
+        yield "__OK__"
+        return
+    before = source_commit(llamacpp_dir)
+    failed = False
+    for event in stream_clone_or_update(llamacpp_dir):
+        if event.startswith("__FAIL__"):
+            yield "Couldn't update the llama.cpp source; keeping what's there.\n"
+            failed = True
+        elif event != "__OK__":
+            yield event
+    steps = []
+    if _venv_python(llamacpp_dir).is_file() and source_commit(llamacpp_dir) != before:
+        steps.append(stream_setup_venv(llamacpp_dir))
+    if _quantize_binary(llamacpp_dir) is not None or _imatrix_binary(llamacpp_dir) is not None:
+        steps.append(stream_build_quantize(llamacpp_dir))
+    for step in steps:
+        for event in step:
+            if event.startswith("__FAIL__"):
+                failed = True
+            elif event != "__OK__":
+                yield event
+    yield "__FAIL__:1" if failed else "__OK__"
+
+
 def stream_setup_venv(llamacpp_dir: Path):
     if not is_cloned(llamacpp_dir):
         yield "llama.cpp isn't cloned yet - clone it first.\n"
@@ -312,7 +374,8 @@ def stream_build_quantize(llamacpp_dir: Path, jobs: int | None = None, prefer: s
     """Make llama-quantize + llama-imatrix available, by the best means the
     machine supports:
 
-    1. Already present (built or previously downloaded) - done.
+    1. Already present and matching the checked-out source - done. Older binaries are
+       replaced; they are set aside first and put back if the new build fails.
     2. ``prefer='source'`` or a working cmake+compiler toolchain - build
        from source (needs cmake and a C/C++ toolchain installed).
     3. Otherwise - download the official prebuilt Windows binaries for the
@@ -327,16 +390,58 @@ def stream_build_quantize(llamacpp_dir: Path, jobs: int | None = None, prefer: s
         yield "llama.cpp isn't cloned yet - clone it first.\n"
         yield "__FAIL__:1"
         return
-    if _quantize_binary(llamacpp_dir) is not None and _imatrix_binary(llamacpp_dir) is not None:
+    if binaries_current(llamacpp_dir):
         yield "llama-quantize and llama-imatrix are already present - nothing to do.\n"
         yield "__OK__"
         return
 
     prefer = (prefer or "auto").lower()
-    if prefer == "source" or (prefer == "auto" and _toolchain_available()):
+    build_dir = llamacpp_dir / "build"
+    old_dir = llamacpp_dir / "build.old"
+    had_binaries = _quantize_binary(llamacpp_dir) is not None
+    # downloaded binaries (no CMake cache) are replaced by a download again, not by compiling
+    was_prebuilt = had_binaries and not (build_dir / "CMakeCache.txt").exists()
+    if had_binaries:
+        yield "The existing binaries are older than the llama.cpp source - replacing them.\n"
+        try:
+            shutil.rmtree(old_dir, ignore_errors=True)
+            build_dir.rename(old_dir)
+        except OSError as exc:
+            yield f"Couldn't move the old build aside ({exc}). Close the app and try again.\n"
+            yield "__FAIL__:1"
+            return
+
+    result = "__FAIL__:1"
+    try:
+        for event in _stream_obtain_binaries(llamacpp_dir, jobs, prefer, was_prebuilt):
+            if event == "__OK__" or event.startswith("__FAIL__"):
+                result = event
+            else:
+                yield event
+        if result == "__OK__":
+            head = source_commit(llamacpp_dir)
+            if head:
+                build_dir.mkdir(parents=True, exist_ok=True)
+                (build_dir / BUILT_MARKER).write_text(head, encoding="utf-8")
+    finally:
+        # also runs if the caller stops reading: never leave the user without their old tools
+        if had_binaries:
+            if result == "__OK__":
+                shutil.rmtree(old_dir, ignore_errors=True)
+            elif old_dir.is_dir():
+                shutil.rmtree(build_dir, ignore_errors=True)
+                old_dir.rename(build_dir)
+    if had_binaries and result != "__OK__":
+        yield "Kept the previous binaries.\n"
+    yield result
+
+
+def _stream_obtain_binaries(llamacpp_dir: Path, jobs: int | None, prefer: str, was_prebuilt: bool):
+    windows = platform.system() == "Windows"
+    if prefer == "source" or (prefer == "auto" and _toolchain_available() and not (windows and was_prebuilt)):
         yield from _stream_build_from_source(llamacpp_dir, jobs=jobs)
         return
-    if platform.system() == "Windows":
+    if windows:
         yield "No cmake/C++ toolchain found - downloading official prebuilt binaries instead.\n"
         yield "(Set one up and use prefer='source' to compile from source.)\n"
         yield from _stream_download_prebuilt(llamacpp_dir)
