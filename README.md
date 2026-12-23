@@ -167,6 +167,14 @@ is redone on the CPU. Type `cpu` in "Device override" to force the CPU.
 Checked here: ComfyUI's own loader reads and runs the files on CPU. Not checked:
 anything on a GPU, or image quality.
 
+## Comparing the formats
+
+Every format choice shows a star rating and size, and **Compare quality and size
+of all formats** under the list has the measured numbers (one table in
+`quant_gui/format_quality.py`). They are weight-rounding error on a synthetic
+layer - not an image or text quality comparison, and without the extra run-time
+error from quantized activations.
+
 ## About "W6A8 ConvRot"
 
 6-bit ConvRot weights that run through INT8 math (ComfyUI's `w6a8_int8`),

@@ -26,7 +26,7 @@ from quant_gui.gpu_profiles import GPU_PROFILE_BY_KEY, GPU_PROFILES, detect_prof
 from quant_gui.hf import HFUrlError, download as hf_download, download_repo as hf_download_repo, parse_hf_url
 from quant_gui.loop_timing import LoopPhaseTimer
 from quant_gui import llamacpp_backend as lcpp
-from quant_gui import ggml_native, sharded
+from quant_gui import format_quality, ggml_native, sharded
 from quant_gui import model_card as mc
 from quant_gui import mixed_quant as mq
 from quant_gui import imatrix_hub
@@ -96,8 +96,10 @@ FORMAT_CHOICES = [
     ("MXFP8 — Blackwell GPUs only", "mxfp8"),
     ("INT4 ConvRot (ctq) — every eligible layer, presets apply", "int4_ctq"),
     ("INT4 ConvRot (pick layers) — experimental, real, via comfy_kitchen (not ctq)", "int4_convrot"),
-    ("GGUF — for ComfyUI-GGUF's loader (Q4_0..Q8_0, not ctq)", "gguf"),
+    ("GGUF — for ComfyUI-GGUF's loader (Q2_K..Q8_0, not ctq)", "gguf"),
 ]
+# every choice carries its quality rating and size, from the one table in quant_gui/format_quality.py
+FORMAT_CHOICES = [(f"{label}  [{format_quality.label_hint(key)}]", key) for label, key in FORMAT_CHOICES]
 
 FORMAT_LABEL_BY_KEY = {v: k for k, v in FORMAT_CHOICES}
 
@@ -2420,9 +2422,13 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                         [c[0] for c in FORMAT_CHOICES],
                         value=FORMAT_CHOICES[0][0],
                         label="Quantization format",
+                        info="★ = quality, measured against each other (see the comparison below). Size is for the layers it "
+                             "quantizes, compared with BF16.",
                     )
                     fmt_value = gr.State(FORMAT_CHOICES[0][1])
                     fmt_help = gr.Markdown(FORMAT_HELP["int8_convrot"])
+                    with gr.Accordion("Compare quality and size of all formats", open=False):
+                        gr.Markdown(format_quality.comparison_markdown())
                     int4_notice = gr.Markdown(visible=False)
                     int4_install_btn = gr.Button("Install comfy-kitchen", visible=False)
                     with gr.Group(visible=False) as int4_group:
