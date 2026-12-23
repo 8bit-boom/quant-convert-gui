@@ -1,9 +1,8 @@
 """Real INT4 ConvRot ("W4A4") conversion, built directly on comfy_kitchen.
 
-`convert_to_quant` (ctq) - the tool the rest of this app wraps - has no INT4
-CLI flag as of this writing (tracked, unaddressed:
-https://github.com/silveroxides/convert_to_quant/issues/50). But the actual
-kernel it would need already exists, shipped by the same ComfyUI ecosystem:
+Written when `convert_to_quant` (ctq) had no INT4. ctq 1.4.0 added one (the app
+offers it too); this backend remains for picking the INT4 layers by regex. It
+is built on a kernel shipped by the same ComfyUI ecosystem:
 `comfy_kitchen.tensor.convrot_w4a4` implements the identical group-256
 Hadamard-rotate + signed-INT4-pack recipe real int4-mixed community models
 use (confirmed against silveroxides/comfy-kitchen source and cross-checked

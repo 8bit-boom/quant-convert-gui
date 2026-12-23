@@ -53,3 +53,28 @@ def test_app_offers_w6a8():
 
     assert "w6a8" in dict((v, k) for k, v in app.FORMAT_CHOICES)
     assert "w6a8" in app.FORMAT_HELP
+
+
+# --- INT4 through ctq ----------------------------------------------------------------------------
+
+def test_int4_command_and_resume():
+    o = ConvertOptions(input_path="m.safetensors", quant_format="int4", convrot=False)
+    args = build_args(o)
+    assert "--int4" in args and "--int8" not in args and "--scaling_mode" not in args
+    assert not o.supports_native_resume
+    assert ConvertOptions(input_path="m", quant_format="int4", convrot=False, custom_layers="a",
+                          custom_type="int8").supports_native_resume
+
+
+def test_int4_size_estimate_keeps_odd_widths():
+    o = ConvertOptions(input_path="m", quant_format="int4", convrot=False)
+    e = estimate_output_size([_t("a.weight", 64, 512), _t("b.weight", 64, 300)], o)
+    assert (e.quantized_count, e.kept_count) == (1, 1)
+    assert e.estimated_bytes == 64 * 512 // 2 + 4 * 64 + 64 * 300 * 2
+
+
+def test_older_formats_need_no_probe():
+    from quant_gui import runner
+
+    assert runner.ctq_supports_format("int8", "/no/such/python")
+    assert not runner.ctq_supports_format("int4", "/no/such/python")

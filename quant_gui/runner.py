@@ -378,11 +378,20 @@ def stream_conversion(
         yield f"__CTQ_FAIL__:{code}"
 
 
-def ctq_supports_w6a8(python_executable: str | None = None) -> bool:
-    """True when the ctq we would launch has --w6a8 (added upstream in 1.4.0). Not cached: the user
-    may run update.bat while the app is open."""
+# formats that only newer ctq builds have: flag -> the module that implements it
+_NEW_FORMAT_MODULES = {
+    "w6a8": "convert_to_quant.formats.w6a8_conversion",
+    "int4": "convert_to_quant.formats.int4_conversion",
+}
+
+
+def ctq_supports_format(quant_format: str, python_executable: str | None = None) -> bool:
+    """True when the ctq we would launch can write `quant_format`. Older formats are always there;
+    w6a8 and int4 arrived in 1.4.x. Not cached: update.bat may run while the app is open."""
+    module = _NEW_FORMAT_MODULES.get(quant_format)
+    if module is None:
+        return True
     key = (python_executable or "").strip() or None
-    module = "convert_to_quant.formats.w6a8_conversion"
     try:
         if key is None:
             if _has_convert_to_quant(None):
@@ -391,7 +400,7 @@ def ctq_supports_w6a8(python_executable: str | None = None) -> bool:
             if not ctq_path:
                 return False
             result = subprocess.run([ctq_path, "--help"], capture_output=True, text=True, timeout=180)
-            return "--w6a8" in (result.stdout or "")
+            return f"--{quant_format}" in (result.stdout or "")
         result = subprocess.run([key, "-c", f"import {module}"], capture_output=True, timeout=60)
         return result.returncode == 0
     except (OSError, ImportError, subprocess.TimeoutExpired):

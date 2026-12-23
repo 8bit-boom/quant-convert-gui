@@ -166,6 +166,17 @@ def estimate_output_size(tensors: list[TensorHeader], opts: ConvertOptions) -> S
                 continue
             chosen_format = "int8" if width and width % 64 == 0 else None
 
+        if chosen_format == "int4":
+            # ctq INT4 ConvRot: two weights per byte + one fp32 scale per row; needs a width
+            # divisible by 64, other layers are kept
+            width = t.shape[1] if len(t.shape) == 2 else 0
+            if width and width % 64 == 0:
+                dtype_size = DTYPE_BYTES.get(t.dtype, 4)
+                estimated_total += int(t.nbytes / dtype_size / 2) + 4 * t.shape[0]
+                quantized += 1
+                continue
+            chosen_format = None
+
         if chosen_format and chosen_format in FORMAT_BYTES_PER_ELEM:
             dtype_size = DTYPE_BYTES.get(t.dtype, 4)
             elem_count = t.nbytes / dtype_size if dtype_size else 0

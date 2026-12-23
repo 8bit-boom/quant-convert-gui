@@ -12,9 +12,8 @@ quantization math itself — it's a front end over
 [`silveroxides/convert_to_quant`](https://github.com/silveroxides/convert_to_quant)
 (the `ctq` CLI), the real tool that builds those files, so the output is
 identical to what you'd get running `ctq` by hand — just without memorizing
-its flags. INT4 ConvRot and GGUF are formats `ctq` doesn't produce, so those
-two go through their own independent backends instead (`comfy_kitchen` and
-`gguf` respectively) — see [About "INT4 ConvRot"](#about-int4-convrot) and
+its flags. GGUF, and INT4 ConvRot with regex-picked layers, go through their
+own independent backends instead (`gguf` and `comfy_kitchen` respectively) — see [About "INT4 ConvRot"](#about-int4-convrot) and
 [About "GGUF"](#about-gguf) below.
 
 There's also a separate **LLM → GGUF** tab for converting text models
@@ -172,10 +171,12 @@ ranking mixing INT4 and int8_tensorwise layers, keeping the text-fusion
 transformer and a handful of other sensitive layers in BF16 — the same
 layers ctq's own `krea2` preset already protects.
 
-`convert_to_quant` (ctq) itself still has **no INT4 CLI flag** on its
-current `main` branch — there's an open, unaddressed request for it,
-[INT4 ConvRot support? · Issue #50](https://github.com/silveroxides/convert_to_quant/issues/50),
-no branch or PR attached — and Lockout's own model card explains they
+`convert_to_quant` (ctq) has its own INT4 since 1.4.0, offered in the app as
+**INT4 ConvRot (ctq)**: every eligible layer goes INT4 (presets and the exclude
+regex apply, custom layers can be INT8, widths that are not a multiple of 64
+are kept, and it always uses simple rounding because the learned mode changed
+nothing in our test). The app's older **INT4 ConvRot (pick layers)** backend,
+described here, stays for choosing the INT4 layers by regex. Lockout's own model card explains they
 found the technique by tracing LAXMAYDAY's recipe to the
 [Starnodes Model Converter](https://github.com/Starnodes2024/comfyui-starnodes-modelconverter),
 a ComfyUI custom node that can't run standalone outside ComfyUI.

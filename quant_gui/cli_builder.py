@@ -18,7 +18,7 @@ class ConvertOptions:
     input_path: str
     output_path: str | None = None
 
-    # "fp8" | "int8" | "w6a8" | "nvfp4" | "mxfp8"
+    # "fp8" | "int8" | "w6a8" | "int4" | "nvfp4" | "mxfp8"
     quant_format: str = "int8"
 
     # INT8 / FP8 shared scaling knobs
@@ -75,9 +75,9 @@ class ConvertOptions:
 
     @property
     def supports_native_resume(self) -> bool:
-        """ctq's plain --w6a8 path never receives --checkpoint-dir/--stop-file, so a stop file
-        would be ignored. With custom/fallback layers it goes through the unified path, which does."""
-        return self.quant_format != "w6a8" or bool(self.custom_type or self.fallback)
+        """ctq's plain --w6a8 / --int4 paths never receive --checkpoint-dir/--stop-file, so a stop
+        file would be ignored. With custom/fallback layers they go through the unified path, which does."""
+        return self.quant_format not in ("w6a8", "int4") or bool(self.custom_type or self.fallback)
 
     @property
     def uses_perf_flags(self) -> bool:
@@ -97,7 +97,7 @@ def validate(opts: ConvertOptions) -> None:
     if not opts.input_path or not opts.input_path.strip():
         raise OptionsError("Choose an input .safetensors file first.")
 
-    if opts.quant_format not in ("fp8", "int8", "w6a8", "nvfp4", "mxfp8"):
+    if opts.quant_format not in ("fp8", "int8", "w6a8", "int4", "nvfp4", "mxfp8"):
         raise OptionsError(f"Unknown quantization format: {opts.quant_format!r}")
 
     if opts.convrot:
@@ -143,6 +143,8 @@ def build_args(opts: ConvertOptions) -> list[str]:
         args.append("--int8")
     elif opts.quant_format == "w6a8":
         args.append("--w6a8")   # ConvRot (group 256) is part of the format; no scaling mode to pick
+    elif opts.quant_format == "int4":
+        args.append("--int4")   # ConvRot W4A4; rows must be a multiple of 64
     elif opts.quant_format == "nvfp4":
         args.append("--nvfp4")
     elif opts.quant_format == "mxfp8":

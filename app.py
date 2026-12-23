@@ -90,7 +90,8 @@ FORMAT_CHOICES = [
     ("FP8 (E4M3) — Ada / Hopper+ GPUs only", "fp8"),
     ("NVFP4 — 4-bit, closest available today (Blackwell GPUs only)", "nvfp4"),
     ("MXFP8 — Blackwell GPUs only", "mxfp8"),
-    ("INT4 ConvRot — experimental, real, via comfy_kitchen (not ctq)", "int4_convrot"),
+    ("INT4 ConvRot (ctq) — every eligible layer, presets apply", "int4_ctq"),
+    ("INT4 ConvRot (pick layers) — experimental, real, via comfy_kitchen (not ctq)", "int4_convrot"),
     ("GGUF — for ComfyUI-GGUF's loader (Q4_0..Q8_0, not ctq)", "gguf"),
 ]
 
@@ -135,11 +136,9 @@ INT4_NOTICE_READY = (
     "Real INT4/W4A4 ConvRot models exist in the wild — e.g. "
     "[LAXMAYDAY/Krea-2-Turbo-int4-tensorwise-mixed](https://huggingface.co/LAXMAYDAY/Krea-2-Turbo-int4-tensorwise-mixed) "
     "and [Lockout/krea2-comfy-int4-mixed](https://huggingface.co/Lockout/krea2-comfy-int4-mixed) — but "
-    "`convert_to_quant` (ctq, the tool the rest of this app wraps) still has no `--int4` flag "
-    "([tracked, unaddressed: issue #50](https://github.com/silveroxides/convert_to_quant/issues/50)). "
-    "This format instead calls **`comfy_kitchen`'s own `convrot_w4a4` kernel directly** — the same "
-    "primitive that recipe (and ctq's own future int4 support, whenever it lands) would use — bypassing "
-    "ctq entirely for this one format.\n\n"
+    "this format calls **`comfy_kitchen`'s own `convrot_w4a4` kernel directly** so you can pick the INT4 "
+    "layers with a regex. `convert_to_quant` now has its own INT4 too (the **INT4 ConvRot (ctq)** entry), "
+    "which applies to every eligible layer.\n\n"
     "**You pick which layers actually go to INT4** via the regex below; everything else quantizable falls "
     "back to plain INT8 tensorwise, and your model preset / exclude-layers rules still apply on top. This "
     "is *not* a reproduction of LAXMAYDAY's or Lockout's exact undisclosed layer list — verified end to end "
@@ -182,6 +181,14 @@ FORMAT_HELP = {
     ),
     "nvfp4": "NVIDIA's 4-bit float block format. Requires a Blackwell GPU and the comfy-kitchen package.",
     "mxfp8": "Microscaling FP8. Requires a Blackwell GPU.",
+    "int4_ctq": (
+        "4-bit ConvRot written by ctq: every eligible layer goes INT4 (much smaller than INT8 and much "
+        "less accurate - on random weights about 14% weight error against 0.7% for INT8). Keep sensitive "
+        "layers out with a model preset, or give some layers INT8 under Advanced → custom layers. Layers "
+        "whose width is not a multiple of 64 are left as they were. Always uses simple rounding: ctq's "
+        "learned mode changed nothing for INT4 in our test. Plain INT4 cannot pause and resume: Stop "
+        "ends the run. To choose INT4 layers by regex instead, use the other INT4 entry."
+    ),
     "int4_convrot": (
         "Real packed-signed-INT4 ConvRot, via comfy_kitchen directly (not ctq). Pick which layers go INT4 "
         "with the regex below; the rest fall back to INT8 tensorwise. Needs SM 7.5+ (Turing onward) for real "
@@ -249,6 +256,10 @@ def build_options(
         quant_format, convrot, eff_scaling_mode = "int8", False, scaling_mode
     else:
         quant_format, convrot, eff_scaling_mode = fmt, False, scaling_mode
+
+    if fmt == "int4_ctq":
+        quant_format = "int4"
+        simple = True   # ctq's learned INT4 produced byte-identical output to simple rounding
 
     preset = LABEL_TO_PRESET.get(preset_label_value, "none")
 
@@ -1788,9 +1799,9 @@ def run_convert(
         yield f"Can't build a valid command: {exc}", None, ""
         return
 
-    if opts.quant_format == "w6a8" and not runner.ctq_supports_w6a8((python_exe or "").strip() or None):
+    if not runner.ctq_supports_format(opts.quant_format, (python_exe or "").strip() or None):
         yield (
-            "The installed ctq has no W6A8 support — run update.bat, or:\n"
+            f"The installed ctq has no {opts.quant_format.upper()} support — run update.bat, or:\n"
             "  pip install --upgrade git+https://github.com/8bit-boom/convert_to_quant@main",
             None,
             "",
@@ -1811,6 +1822,9 @@ def run_convert(
         Path(opts.output_path).parent.mkdir(parents=True, exist_ok=True)
     else:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    if fmt == "int4_ctq" and quality_mode != "simple":
+        merge_note += "INT4 (ctq) always uses simple rounding: its learned mode did not change the output.\n\n"
 
     yield "", None, _progress_bar_html(0, "Starting ctq...")
     # Matches both "(12/264) Processing (INT8): blocks.0.mlp.up.weight" and
@@ -1870,7 +1884,7 @@ def run_convert(
                     log += f"Output: {result_path}\n"
                     log += _write_model_card(
                         kind="ctq", output_path=result_path, source=input_path, command=format_command(opts),
-                        quant_label="W6A8 ConvRot" if opts.quant_format == "w6a8" else (
+                        quant_label=f"{opts.quant_format.upper()} ConvRot" if opts.quant_format in ("w6a8", "int4") else (
                             f"{opts.quant_format.upper()}" + (" ConvRot" if opts.convrot else "") + f" ({opts.scaling_mode}-wise scaling)"),
                         settings=[("Preset", opts.preset), ("ConvRot group size", opts.convrot_group_size if opts.convrot else ""),
                                   ("Mode", "simple" if opts.simple else "learned rounding"),
@@ -3110,12 +3124,10 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                 "- **NVFP4** — NVIDIA's 4-bit floating point block format; needs a Blackwell GPU.\n"
                 "- **INT4 ConvRot** — real packed-signed-INT4 ConvRot (group-256 Hadamard rotation + INT4 "
                 "quantization), the same recipe behind LAXMAYDAY's and Lockout's Krea-2 int4-mixed releases. "
-                "`convert_to_quant` itself still has no INT4 CLI flag "
-                "([issue #50](https://github.com/silveroxides/convert_to_quant/issues/50) remains unaddressed), "
-                "so this format doesn't go through ctq at all — it calls "
-                "[comfy_kitchen](https://github.com/Comfy-Org/comfy-kitchen)'s own `convrot_w4a4` kernel "
-                "directly (the same kernel the Starnodes Model Converter uses). Needs `pip install comfy-kitchen` "
-                "and works best on Turing+ (SM 7.5+) GPUs, though it also runs — slowly — on CPU.\n"
+                "Two entries: **ctq** converts every eligible layer (presets apply); **pick layers** calls "
+                "[comfy_kitchen](https://github.com/Comfy-Org/comfy-kitchen)'s `convrot_w4a4` kernel "
+                "directly with your regex and needs `pip install comfy-kitchen`.\n"
+                "- **W6A8 ConvRot** — 6-bit weights run through INT8 math, between INT8 and INT4.\n"
                 "- **GGUF** — a completely different container/quant format (llama.cpp's), read by ComfyUI "
                 "through the separate [city96/ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) custom "
                 "node. `convert_to_quant` never touches GGUF at all, so this also bypasses ctq — it calls the "
