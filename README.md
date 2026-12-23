@@ -141,6 +141,27 @@ benchmark is run, and the card says so), or a guessed license - a quantized
 file inherits its base model's license, so the card tells you to check it and
 add the `license:` field yourself. The output file is never uploaded by the app.
 
+## About W3A8 / W4A8 / W5A8
+
+3-, 4- and 5-bit ConvRot weights with one scale per 16 values, run through INT8
+math (ComfyUI's `w3a8_int8`, `asym_w4a8_int8`, `w5a8_int8`). `ctq` does not
+write them, so the app makes them with `comfy-kitchen` (0.2.42 or newer for 3-
+and 5-bit; `update.bat` upgrades it if installed).
+
+| Format | Weight error* | Size per weight | ComfyUI |
+|---|---|---|---|
+| W3A8 | ~15% | ~0.44 B | 0.47+ |
+| W4A8 | ~7% | ~0.56 B | recent |
+| W5A8 | ~4% | ~0.69 B | 0.47+ |
+| W6A8 | ~2% | ~0.81 B | 0.39+ |
+
+\* relative error on random weights; INT8 is about 0.7% and INT4 ConvRot 14%.
+
+Every eligible layer with a width divisible by 256 gets the format; other
+layers go INT8 and preset/exclude matches stay BF16. Stop & resume works.
+Checked here: ComfyUI's own loader reads and runs the files on CPU. Not checked:
+GPU speed, or image quality.
+
 ## About "W6A8 ConvRot"
 
 6-bit ConvRot weights that run through INT8 math (ComfyUI's `w6a8_int8`),

@@ -40,6 +40,7 @@ from quant_gui.gguf_inspect import format_inspection, inspect_gguf
 from quant_gui import gguf_edit as ge
 from quant_gui.int4_backend import stream_int4_conversion, stream_install as stream_int4_install
 from quant_gui.int4_backend import is_available as int4_is_available
+from quant_gui.int4_backend import GROUPED_FORMATS
 from quant_gui import runner
 from quant_gui.runner import stream_conversion
 from quant_gui.size_estimate import estimate_from_file, estimate_gguf_from_file, estimate_int4_mixed_from_file
@@ -87,6 +88,9 @@ FORMAT_CHOICES = [
     ("INT8 — ConvRot (recommended, matches Kroma-Quant *-int8-convrot* files)", "int8_convrot"),
     ("INT8 — mixed precision (row/block/tensor scaling, no rotation)", "int8_plain"),
     ("W6A8 ConvRot — 6-bit weights, INT8 math (new; needs a recent ComfyUI)", "w6a8"),
+    ("W5A8 — 5-bit weights, INT8 math (comfy-kitchen; ComfyUI 0.47+)", "w5a8"),
+    ("W4A8 — 4-bit weights, INT8 math (comfy-kitchen; needs a recent ComfyUI)", "w4a8"),
+    ("W3A8 — 3-bit weights, INT8 math (comfy-kitchen; ComfyUI 0.47+)", "w3a8"),
     ("FP8 (E4M3) — Ada / Hopper+ GPUs only", "fp8"),
     ("NVFP4 — 4-bit, closest available today (Blackwell GPUs only)", "nvfp4"),
     ("MXFP8 — Blackwell GPUs only", "mxfp8"),
@@ -167,6 +171,24 @@ FORMAT_HELP = {
         "Pair it with a model preset below to keep sensitive layers (norms, embeddings, modulation) in "
         "BF16 while the rest goes to INT8: this is the 'mixed precision INT8' style used by repos like "
         "PotatoForge/Kroma-INT8-Quants."
+    ),
+    "w5a8": (
+        "5-bit ConvRot weights with one scale per 16 values, run through INT8 math; made with comfy-kitchen "
+        "(not ctq). On random weights the weight error was about 4% (INT8 about 0.7%, INT4 ConvRot 14%). "
+        "Every eligible layer with a width divisible by 256 gets it; other layers go INT8, and your preset / "
+        "exclude rules stay at full precision. Needs ComfyUI 0.47 or newer to load. Image quality has not been compared."
+    ),
+    "w4a8": (
+        "4-bit ConvRot weights with one scale per 16 values, run through INT8 math; made with comfy-kitchen "
+        "(not ctq). On random weights the weight error was about 7% (INT8 about 0.7%, INT4 ConvRot 14%). "
+        "Every eligible layer with a width divisible by 256 gets it; other layers go INT8, and your preset / "
+        "exclude rules stay at full precision. Needs ComfyUI with this format to load. Image quality has not been compared."
+    ),
+    "w3a8": (
+        "3-bit ConvRot weights with one scale per 16 values, run through INT8 math; made with comfy-kitchen "
+        "(not ctq). On random weights the weight error was about 15% (INT8 about 0.7%, INT4 ConvRot 14%). "
+        "Every eligible layer with a width divisible by 256 gets it; other layers go INT8, and your preset / "
+        "exclude rules stay at full precision. Needs ComfyUI 0.47 or newer to load. Image quality has not been compared."
     ),
     "w6a8": (
         "6-bit weights with ConvRot, run through INT8 math: between INT8 and INT4 in size (about 80% of an "
@@ -310,18 +332,21 @@ def on_format_change(fmt: str):
     is_int8_convrot = fmt == "int8_convrot"
     is_plain_int8_or_fp8 = fmt in ("int8_plain", "fp8")
     is_int4 = fmt == "int4_convrot"
+    is_grouped = fmt in GROUPED_FORMATS     # also made with comfy_kitchen, but no layer picking
     is_gguf = fmt == "gguf"
     int4_ready = int4_is_available()
     gguf_ready = gguf_is_available()
     int4_notice_text = INT4_NOTICE_READY if int4_ready else INT4_NOTICE_MISSING if is_int4 else ""
+    if is_grouped:
+        int4_notice_text = "" if int4_ready else INT4_NOTICE_MISSING
     gguf_notice_text = GGUF_NOTICE_READY if gguf_ready else GGUF_NOTICE_MISSING if is_gguf else ""
     return (
         gr.update(visible=is_int8_convrot),  # convrot group
         gr.update(visible=is_plain_int8_or_fp8),  # scaling mode group
         gr.update(value=FORMAT_HELP.get(fmt, "")),
-        gr.update(value=int4_notice_text, visible=is_int4),  # int4 notice
+        gr.update(value=int4_notice_text, visible=is_int4 or bool(is_grouped and not int4_ready)),  # int4 notice
         gr.update(visible=is_int4),  # int4 options group
-        gr.update(visible=is_int4 and not int4_ready),  # int4 install button
+        gr.update(visible=(is_int4 or is_grouped) and not int4_ready),  # int4 install button
         gr.update(value=gguf_notice_text, visible=is_gguf),  # gguf notice
         gr.update(visible=is_gguf),  # gguf options group
         gr.update(visible=is_gguf and not gguf_ready),  # gguf install button
@@ -459,6 +484,7 @@ def run_int4_convert(
     device: str,
     checkpoint=None,
     save_progress: bool = False,
+    target: str = "int4",
 ):
     input_path = (input_path or "").strip()
     if not input_path:
@@ -467,6 +493,10 @@ def run_int4_convert(
     if not sharded.input_exists(input_path):
         yield f"Input file not found on disk: {input_path}", None, ""
         return
+    grouped = target in GROUPED_FORMATS
+    label = target.upper() if grouped else "INT4 ConvRot"
+    if grouped:                                   # no layer picking: every eligible layer
+        int4_layers_regex, int4_fallback_int8 = "", True
     if not int4_is_available():
         yield f"comfy-kitchen isn't installed. Install it with:\n  pip install comfy-kitchen\n\nThen re-run.", None, ""
         return
@@ -478,7 +508,7 @@ def run_int4_convert(
         output_path = str(OUTPUT_DIR / name) if not os.path.isabs(name) and os.sep not in name else name
     else:
         stem = sharded.logical_stem(input_path)
-        output_path = str(OUTPUT_DIR / f"{stem}-int4-mixed.safetensors")
+        output_path = str(OUTPUT_DIR / f"{stem}-{target if grouped else 'int4-mixed'}.safetensors")
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
     if checkpoint is None and save_progress:
@@ -489,14 +519,15 @@ def run_int4_convert(
                 "output_name": output_name, "auto_output": auto_output,
                 "int4_layers_regex": int4_layers_regex, "preset": preset_label_value,
                 "exclude_layers": exclude_layers, "fallback_int8": int4_fallback_int8,
-                "device": device,
+                "device": device, "target": target,
             },
             output_path=output_path,
         )
 
-    log = f"Converting (INT4 ConvRot via comfy_kitchen, device={device or 'cpu'})\n"
+    log = f"Converting ({label} via comfy_kitchen, device={device or 'cpu'})\n"
     log += f"  input:  {input_path}\n  output: {output_path}\n"
-    log += f"  INT4 layers regex: {int4_layers_regex or '(none — no layers go INT4)'}\n"
+    if not grouped:
+        log += f"  INT4 layers regex: {int4_layers_regex or '(none — no layers go INT4)'}\n"
     log += f"  preset: {preset}\n\n"
     if checkpoint is not None and checkpoint.completed_count:
         log += (
@@ -505,7 +536,7 @@ def run_int4_convert(
         )
     elif checkpoint is not None:
         log += "💾 Resumable progress is being saved - you can Stop & resume this run at any point.\n\n"
-    yield log, None, _progress_bar_html(0, "Starting INT4 conversion...")
+    yield log, None, _progress_bar_html(0, f"Starting {label} conversion...")
 
     control = RunControl()
     run_control.register(control)
@@ -515,7 +546,7 @@ def run_int4_convert(
             input_path, output_path, (int4_layers_regex or "").strip() or None,
             preset=preset, exclude_regex=(exclude_layers or "").strip() or None,
             fallback_int8=int4_fallback_int8, device=(device or "cpu").strip() or "cpu",
-            control=control, checkpoint=checkpoint,
+            control=control, checkpoint=checkpoint, target=target,
         ):
             kind = item[0]
             if kind == "progress":
@@ -528,24 +559,24 @@ def run_int4_convert(
                 result_path = output_path if Path(output_path).is_file() else None
                 log += (
                     f"\n✅ Conversion finished.\n"
-                    f"  {stats.int4_count} layer(s) → INT4 ConvRot\n"
+                    f"  {stats.int4_count} layer(s) → {label}\n"
                     f"  {stats.int8_count} layer(s) → INT8 tensorwise (fallback)\n"
                     f"  {stats.kept_count} layer(s) kept at original/BF16 precision\n"
                 )
                 if stats.skipped_shape_count:
                     log += (
-                        f"  ⚠️ {stats.skipped_shape_count} layer(s) matched the INT4 regex but their shape isn't "
-                        f"divisible by 256/64, so they fell back to INT8 instead.\n"
+                        f"  ⚠️ {stats.skipped_shape_count} layer(s) were meant for {label} but their width isn't "
+                        f"divisible by 256, so they went INT8 instead.\n"
                     )
                 if result_path:
                     log += f"Output: {result_path}\n"
                     log += _write_model_card(
-                        kind="int4", output_path=result_path, source=input_path,
-                        quant_label="INT4 ConvRot (comfy-kitchen)",
+                        kind="grouped_int8" if grouped else "int4", output_path=result_path, source=input_path,
+                        quant_label=f"{label} (comfy-kitchen)",
                         settings=[("Preset", preset), ("INT4 layer regex", (int4_layers_regex or "").strip()),
                                   ("INT8 fallback for other layers", "yes" if int4_fallback_int8 else "no"),
                                   ("Kept at full precision (regex)", (exclude_layers or "").strip())],
-                        summary=[f"{stats.int4_count} layer(s) INT4 ConvRot", f"{stats.int8_count} layer(s) INT8 tensorwise (fallback)",
+                        summary=[f"{stats.int4_count} layer(s) {label}", f"{stats.int8_count} layer(s) INT8 tensorwise (fallback)",
                                  f"{stats.kept_count} layer(s) kept at original precision"],
                     )
                 if checkpoint is not None:
@@ -1797,11 +1828,11 @@ def run_convert(
 ):
     input_path = (input_local or "").strip() if source == "Local file path" else (input_hf or "").strip()
 
-    if fmt == "int4_convrot":
+    if fmt == "int4_convrot" or fmt in GROUPED_FORMATS:
         yield from run_int4_convert(
             input_path, output_name, auto_output, preset_label_value,
             int4_layers_regex, int4_fallback_int8, exclude_layers, device,
-            save_progress=save_progress,
+            save_progress=save_progress, target=fmt if fmt in GROUPED_FORMATS else "int4",
         )
         return
 
@@ -2253,7 +2284,7 @@ def run_resume(checkpoint_id: str):
         yield from run_int4_convert(
             p.get("input_path", ""), p.get("output_name", ""), bool(p.get("auto_output", True)),
             p.get("preset", ""), p.get("int4_layers_regex", ""), bool(p.get("fallback_int8", True)),
-            p.get("exclude_layers", ""), p.get("device", "cpu"), checkpoint=cp,
+            p.get("exclude_layers", ""), p.get("device", "cpu"), checkpoint=cp, target=p.get("target", "int4"),
         )
         return
     if cp.backend == "gguf":
@@ -3487,6 +3518,8 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
         rest = args[3:]
         if rest[preview_field_index["fmt_value"]] == "int4_convrot":
             return "(INT4 ConvRot doesn't run through ctq - see the notice above the format picker.)"
+        if rest[preview_field_index["fmt_value"]] in GROUPED_FORMATS:
+            return "(This format doesn't run through ctq - it is made with comfy-kitchen.)"
         if rest[preview_field_index["fmt_value"]] == "gguf":
             return "(GGUF doesn't run through ctq - see the notice above the format picker.)"
         try:
@@ -3569,6 +3602,11 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                 input_path, (int4_regex_v or "").strip() or None, preset=preset,
                 exclude_regex=(exclude_layers_v or "").strip() or None,
                 fallback_int8=int4_fallback_v, gpu_vram_gb=vram,
+            )
+        if fmt_v in GROUPED_FORMATS:
+            return estimate_int4_mixed_from_file(
+                input_path, None, preset=preset, exclude_regex=(exclude_layers_v or "").strip() or None,
+                fallback_int8=True, gpu_vram_gb=vram, target=fmt_v,
             )
         if fmt_v == "gguf":
             return estimate_gguf_from_file(

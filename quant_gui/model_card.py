@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-KINDS = ("ctq", "int4", "gguf_image", "gguf_llm")
+KINDS = ("ctq", "int4", "grouped_int8", "gguf_image", "gguf_llm")
 
 _USAGE = {
     "ctq": (
@@ -33,6 +33,12 @@ _USAGE = {
         "[comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen); layers whose shape does not suit "
         "INT4 fall back to INT8 or stay at full precision (see the summary above). It needs a loader that "
         "understands comfy-kitchen's quantized layouts - plain loaders will not read it."
+    ),
+    "grouped_int8": (
+        "This is a `.safetensors` checkpoint with grouped-scale ConvRot layers that run through INT8 math "
+        "(ComfyUI's `w3a8_int8`, `asym_w4a8_int8` or `w5a8_int8`), made with "
+        "[comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen). Load it with a ComfyUI recent enough "
+        "to know the format (0.47 or newer for 3- and 5-bit); plain loaders will not read it."
     ),
     "gguf_image": (
         "Put the file in `ComfyUI/models/unet/` and load it with the **Unet Loader (GGUF)** node from "
@@ -50,6 +56,7 @@ _USAGE = {
 _KIND_TAGS = {
     "ctq": ["quantized", "safetensors", "convert-to-quant"],
     "int4": ["quantized", "safetensors", "int4"],
+    "grouped_int8": ["quantized", "safetensors", "int8"],
     "gguf_image": ["quantized", "gguf"],
     "gguf_llm": ["quantized", "gguf", "llama.cpp"],
 }

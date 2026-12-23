@@ -36,6 +36,13 @@ INT4_QUANT_GROUPSIZE = 64  # fixed by comfy_kitchen's int4 tensor-core kernel
 MIN_QUANTIZABLE_DIM = 8
 MIN_SM_VERSION = (7, 5)  # Turing+ - comfy_kitchen's own TensorCoreConvRotW4A4Layout.MIN_SM_VERSION
 
+# "grouped" formats: ConvRot weights with one scale per 16 values, run through INT8 math.
+# target -> (weight bits, ComfyUI's comfy_quant format name). ComfyUI loads them with the same
+# code as w6a8_int8; the w3/w5 names need ComfyUI 0.47 or newer.
+GROUPED_FORMATS = {"w3a8": (3, "w3a8_int8"), "w4a8": (4, "asym_w4a8_int8"), "w5a8": (5, "w5a8_int8")}
+GROUP_SIZE = 16
+MIN_KITCHEN_VERSION = (0, 2, 42)  # first comfy-kitchen with the 3- and 5-bit widths
+
 
 class Int4BackendError(RuntimeError):
     pass
@@ -43,6 +50,41 @@ class Int4BackendError(RuntimeError):
 
 def is_available() -> bool:
     return importlib.util.find_spec("comfy_kitchen") is not None
+
+
+def kitchen_too_old() -> str | None:
+    """The installed comfy-kitchen version when it predates the 3/5-bit formats, else None."""
+    import importlib.metadata
+
+    try:
+        version = importlib.metadata.version("comfy-kitchen")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    parts = tuple(int(p) for p in re.findall(r"\d+", version)[:3])
+    return version if parts < MIN_KITCHEN_VERSION else None
+
+
+def _quantize_grouped(tensor, key: str, bits: int, format_name: str):
+    """(tensors to write under `key`, quant metadata) for one grouped-scale layer."""
+    import torch
+    from comfy_kitchen.tensor.w4a8_int8 import quantize_w4a8_int8_weight
+
+    qdata, s_rel, s_channel, correction, codebook = quantize_w4a8_int8_weight(
+        tensor.float(), group_size=GROUP_SIZE, convrot_groupsize=CONVROT_GROUPSIZE, bits=bits,
+    )
+    if correction is not None:      # only asymmetric weights have one; we ask for symmetric
+        raise Int4BackendError(f"unexpected correction tensor for {key}")
+    base = key[: -len(".weight")] if key.endswith(".weight") else key
+    config = {"format": format_name, "group_size": GROUP_SIZE, "convrot_groupsize": CONVROT_GROUPSIZE}
+    tensors = {
+        key: qdata.contiguous().cpu(),
+        f"{base}.weight_s_rel": s_rel.contiguous().cpu(),
+        f"{base}.weight_s_channel": s_channel.contiguous().cpu(),
+        f"{base}.comfy_quant": torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
+    }
+    if codebook is not None:
+        tensors[f"{base}.weight_codebook"] = codebook.contiguous().cpu()
+    return tensors, config
 
 
 def install_hint() -> str:
@@ -116,8 +158,13 @@ def convert_int4_mixed(
     progress_cb=None,
     control=None,
     checkpoint: Checkpoint | None = None,
+    target: str = "int4",
 ) -> Int4ConvertStats:
-    """Convert a safetensors model to a mixed INT4 ConvRot / INT8 tensorwise
+    """`target` "int4" is described below. "w3a8"/"w4a8"/"w5a8" use the same loop: every
+    eligible layer (or only those matching `int4_layers_regex`, if given) with a width divisible
+    by 256 gets that grouped format; the stats' int4_count then counts those layers.
+
+    Convert a safetensors model to a mixed INT4 ConvRot / INT8 tensorwise
     / BF16 file, streaming one tensor at a time (never holds the whole model
     in RAM at once).
 
@@ -147,6 +194,15 @@ def convert_int4_mixed(
 
     from comfy_kitchen.tensor import TensorWiseINT8Layout
     from comfy_kitchen.tensor.convrot_w4a4 import TensorCoreConvRotW4A4Layout
+
+    grouped = GROUPED_FORMATS.get(target)
+    if grouped is None and target != "int4":
+        raise Int4BackendError(f"unknown target {target!r}")
+    if grouped and grouped[0] in (3, 5) and kitchen_too_old():
+        raise Int4BackendError(
+            f"comfy-kitchen {kitchen_too_old()} is too old for {target.upper()}. Run update.bat, or:\n"
+            "  pip install --upgrade comfy-kitchen"
+        )
 
     exclude_kw, highprec_kw = _preset_lists(preset)
     int4_re = re.compile(int4_layers_regex) if int4_layers_regex else None
@@ -213,13 +269,12 @@ def convert_int4_mixed(
             wants_int4 = (
                 not excluded
                 and is_quantizable_shape
-                and int4_re is not None
-                and int4_re.search(key) is not None
+                and (int4_re.search(key) is not None if int4_re is not None else grouped is not None)
             )
             int4_shape_ok = (
                 wants_int4
                 and tensor.shape[1] % CONVROT_GROUPSIZE == 0
-                and tensor.shape[1] % INT4_QUANT_GROUPSIZE == 0
+                and (grouped is not None or tensor.shape[1] % INT4_QUANT_GROUPSIZE == 0)
             )
 
             skipped_shape = wants_int4 and not int4_shape_ok
@@ -230,7 +285,12 @@ def convert_int4_mixed(
             quant_entry: dict | None = None
             kind = "kept"
 
-            if int4_shape_ok:
+            if int4_shape_ok and grouped:
+                key_tensors, quant_entry = _quantize_grouped(tensor, key, *grouped)
+                stats.int4_count += 1
+                stats.int4_layer_names.append(base_key)
+                kind = "int4"
+            elif int4_shape_ok:
                 qdata, params = TensorCoreConvRotW4A4Layout.quantize(
                     tensor.float(), convrot_groupsize=CONVROT_GROUPSIZE, quant_group_size=INT4_QUANT_GROUPSIZE,
                 )
@@ -268,7 +328,7 @@ def convert_int4_mixed(
                     quant=quant_entry, skipped_shape=skipped_shape,
                 )
 
-    metadata = {"converted_by": "quant-convert-gui (INT4 ConvRot via comfy_kitchen)"}
+    metadata = {"converted_by": f"quant-convert-gui ({'INT4 ConvRot' if target == 'int4' else target.upper()} via comfy_kitchen)"}
     if quant_map["layers"]:
         metadata["_quantization_metadata"] = json.dumps(quant_map)
 
@@ -291,6 +351,7 @@ def stream_int4_conversion(
     device: str = "cpu",
     control=None,
     checkpoint: Checkpoint | None = None,
+    target: str = "int4",
 ):
     """Generator wrapper around convert_int4_mixed for UIs: runs the (blocking)
     conversion in a background thread and yields text/progress events as it
@@ -316,6 +377,7 @@ def stream_int4_conversion(
                 input_path, output_path, int4_layers_regex,
                 preset=preset, exclude_regex=exclude_regex, fallback_int8=fallback_int8,
                 device=device, progress_cb=progress_cb, control=control, checkpoint=checkpoint,
+                target=target,
             )
             q.put(("ok", stats))
         except RunCancelled:

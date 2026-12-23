@@ -252,12 +252,14 @@ def estimate_int4_mixed(
     preset: str = "none",
     exclude_regex: str | None = None,
     fallback_int8: bool = True,
+    target: str = "int4",
 ) -> SizeEstimate:
     """Same idea as estimate_output_size, for the separate INT4 ConvRot
     (comfy_kitchen) path - int4_backend.py owns the real divisibility rules,
     imported here rather than re-guessed so the two never drift apart."""
-    from .int4_backend import CONVROT_GROUPSIZE, INT4_QUANT_GROUPSIZE
+    from .int4_backend import CONVROT_GROUPSIZE, GROUPED_FORMATS, INT4_QUANT_GROUPSIZE
 
+    grouped = GROUPED_FORMATS.get(target)
     exclude_kw, highprec_kw, _remove_kw = _preset_lists(preset)
     int4_re = re.compile(int4_regex) if int4_regex else None
     exclude_re = re.compile(exclude_regex) if exclude_regex else None
@@ -277,16 +279,21 @@ def estimate_int4_mixed(
         elem_count = t.nbytes / dtype_size if dtype_size else 0
 
         wants_int4 = (
-            not excluded and is_quantizable_shape and int4_re is not None and int4_re.search(t.name) is not None
+            not excluded and is_quantizable_shape
+            and (int4_re.search(t.name) is not None if int4_re is not None else grouped is not None)
         )
         int4_shape_ok = (
             wants_int4
             and len(t.shape) == 2
             and t.shape[1] % CONVROT_GROUPSIZE == 0
-            and t.shape[1] % INT4_QUANT_GROUPSIZE == 0
+            and (grouped is not None or t.shape[1] % INT4_QUANT_GROUPSIZE == 0)
         )
 
-        if int4_shape_ok:
+        if int4_shape_ok and grouped:
+            # bits/8 per weight + one fp8 scale per 16 weights + one fp32 scale per row
+            estimated_total += int(elem_count * (grouped[0] / 8 + 1 / 16)) + 4 * t.shape[0]
+            int4_count += 1
+        elif int4_shape_ok:
             estimated_total += int(elem_count * 0.5 * 1.02)  # 0.5 byte/elem + small scale overhead
             int4_count += 1
         elif not excluded and is_quantizable_shape and fallback_int8:
@@ -401,6 +408,7 @@ def estimate_int4_mixed_from_file(
     exclude_regex: str | None = None,
     fallback_int8: bool = True,
     gpu_vram_gb: float | None = None,
+    target: str = "int4",
 ) -> str:
     if not path or not input_exists(path):
         return "Pick an input file first."
@@ -408,5 +416,5 @@ def estimate_int4_mixed_from_file(
         tensors = read_header(path)
     except SafetensorsHeaderError as exc:
         return f"Couldn't read that file: {exc}"
-    est = estimate_int4_mixed(tensors, int4_regex, preset, exclude_regex, fallback_int8)
+    est = estimate_int4_mixed(tensors, int4_regex, preset, exclude_regex, fallback_int8, target)
     return format_estimate_markdown(est, gpu_vram_gb)

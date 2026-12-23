@@ -22,6 +22,6 @@ jobs:
         # Deliberately NOT requirements.txt: it pulls ctq from git, whose
         # dependency tree is heavy and unnecessary for the test suite
         # (tests gate the optional backends behind is_available() checks).
-        run: pip install pytest numpy gguf safetensors scipy gradio huggingface_hub
+        run: pip install pytest numpy gguf safetensors scipy gradio huggingface_hub comfy-kitchen
       - name: Run tests
         run: python -m pytest tests/ -q -p no:cacheprovider -m "not bench"
