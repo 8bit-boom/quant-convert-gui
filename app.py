@@ -916,7 +916,8 @@ def run_llm_convert(model_dir: str, output_name: str, outtype: str):
             yield log, result_path
 
 
-def run_llm_generate_imatrix(model_gguf: str, calib_mode: str, calibration_file: str, output_name: str):
+def run_llm_generate_imatrix(model_gguf: str, calib_mode: str, calibration_file: str, output_name: str,
+                             dkl_probe: bool = False):
     model_gguf = (model_gguf or "").strip()
     auto_note = ""
     if not model_gguf:
@@ -951,7 +952,8 @@ def run_llm_generate_imatrix(model_gguf: str, calib_mode: str, calibration_file:
     log += f"  output: {output_path}\n\n"
     yield log, None
     result_path = None
-    for line in lcpp.stream_generate_imatrix(LLAMACPP_DIR, model_gguf, output_path, calibration_file=calib or None):
+    for line in lcpp.stream_generate_imatrix(LLAMACPP_DIR, model_gguf, output_path, calibration_file=calib or None,
+                                              dkl_probe=bool(dkl_probe)):
         if line == "__OK__":
             result_path = output_path if Path(output_path).is_file() else None
             log += f"\n✅ Importance matrix generated.\nOutput: {result_path or output_path}\n"
@@ -1043,6 +1045,74 @@ def _resolve_llm_input(input_gguf: str) -> tuple[str, str]:
         return input_gguf, ""
     detected = newest_model_gguf()
     return (detected, f"(auto-detected newest model GGUF: {detected})\n") if detected else ("", "")
+
+
+def run_llm_target_quantize(input_gguf: str, unit: str, value, imatrix_file: str, tensor_type_file: str, output_name: str):
+    """llama.cpp picks a type per tensor to hit a size or bits-per-weight target."""
+    path, auto_note = _resolve_llm_input(input_gguf)
+    if not path or not Path(path).is_file():
+        yield "No input GGUF given and none auto-detected - convert in step 3 first, or paste a .gguf path.", None
+        return
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        number = 0.0
+    if number <= 0:
+        yield "Enter a target above 0.", None
+        return
+    by_size = str(unit).startswith("GiB")
+    if not lcpp.is_quantize_built(LLAMACPP_DIR):
+        yield "llama-quantize isn't built yet - see the Setup section above.", None
+        return
+    try:
+        full = gguf_header.is_full_precision(gguf_header.read(path))
+    except (OSError, ValueError) as exc:
+        yield f"Could not read {path} as a GGUF file: {exc}", None
+        return
+    if full is False:
+        yield "The input is already quantized. Use the F16/BF16 (or F32) GGUF from step 3.", None
+        return
+    imatrix_file = (imatrix_file or "").strip()
+    if not imatrix_file:
+        imatrix_file = newest_imatrix() or ""
+        if imatrix_file:
+            auto_note += f"(auto-detected imatrix: {imatrix_file})\n"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    name = (output_name or "").strip()
+    tag = f"{number:g}GiB" if by_size else f"{number:g}bpw"
+    out_path = (str(OUTPUT_DIR / name) if name and not os.path.isabs(name) and os.sep not in name else name) or str(
+        OUTPUT_DIR / f"{Path(path).stem}-target-{tag}.gguf")
+    log = f"Quantizing {path} to a target of {tag} (llama.cpp picks each tensor's type)\n{auto_note}  output: {out_path}\n\n"
+    yield log, None
+    clamped = False
+    result_path = None
+    for line in lcpp.stream_quantize_target(
+        LLAMACPP_DIR, path, out_path, imatrix_file,
+        target_size_gib=number if by_size else None, target_bpw=None if by_size else number,
+        tensor_type_file=(tensor_type_file or "").strip() or None,
+    ):
+        if line == "__OK__":
+            result_path = out_path if Path(out_path).is_file() else None
+            size = Path(out_path).stat().st_size if result_path else 0
+            log += f"\n✅ Done. Output: {result_path or out_path} ({size / 2**30:.2f} GiB)\n"
+            if clamped:
+                log += "⚠️ The target was below the smallest possible file, so llama.cpp made the smallest one instead.\n"
+            if size and size >= Path(path).stat().st_size * 0.98:
+                log += "⚠️ The target is as large as the input, so nothing was quantized.\n"
+            if result_path:
+                log += _write_model_card(
+                    kind="gguf_llm", output_path=result_path, source=path, quant_label=f"llama.cpp target {tag}",
+                    pipeline_tag="text-generation",
+                    settings=[("Target", tag), ("Importance matrix", Path(imatrix_file).name)],
+                )
+            yield log, result_path
+        elif line.startswith("__FAIL__"):
+            log += "\n❌ Quantization failed (see log above).\n"
+            yield log, None
+        else:
+            clamped = clamped or "clamping to minimum" in line
+            log += line
+            yield log, result_path
 
 
 def run_llm_mixed_preview(input_gguf: str, imatrix_file: str, target_gb):
@@ -2750,6 +2820,10 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                     label="Custom calibration text file", placeholder="/path/to/calibration.txt", visible=False,
                 )
             llm_imatrix_output_name = gr.Textbox(label="Output filename (optional)", placeholder="auto")
+            llm_imatrix_probe = gr.Checkbox(
+                label="Also probe each tensor's effect (--dkl-probe)", value=False,
+                info="Slower. Lets \"Target a size\" in step 5 score tensors by measurement instead of estimating.",
+            )
             llm_imatrix_btn = gr.Button("Generate importance matrix")
 
             gr.Markdown(
@@ -2793,6 +2867,17 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
                     llm_mixed_preview_btn = gr.Button("Preview sizes")
                     llm_mixed_btn = gr.Button("Quantize with recipe", variant="primary")
                 llm_mixed_preview = gr.Markdown()
+            with gr.Accordion("Target a size (llama.cpp picks the types)", open=False):
+                gr.Markdown(
+                    "llama.cpp's own `--target-size` / `--target-bpw`: it chooses a type for **every tensor** to "
+                    "reach your target. **Needs an importance matrix** (step 4) and a llama.cpp from late November "
+                    "2026 or newer. With a matrix made using the probe option it scores tensors by measurement. "
+                    "It uses the Input GGUF, matrix and per-layer overrides above; the quant type box is ignored."
+                )
+                with gr.Row():
+                    llm_target_unit = gr.Radio(["GiB (file size)", "bits per weight"], value="GiB (file size)", label="Target in")
+                    llm_target_value = gr.Number(label="Target", value=0, minimum=0)
+                llm_target_btn = gr.Button("Quantize to target", variant="primary")
             with gr.Accordion("Merge importance matrices / use Unsloth's published matrix", open=False):
                 gr.Markdown(
                     "Combine matrices with `llama-imatrix --in-file a --in-file b` (statistics are **added**, so "
@@ -3980,9 +4065,15 @@ with gr.Blocks(title="Quant Convert GUI") as demo:
     )
     llm_imatrix_btn.click(
         run_llm_generate_imatrix,
-        inputs=[llm_imatrix_model, llm_calib_mode, llm_imatrix_calibration, llm_imatrix_output_name],
+        inputs=[llm_imatrix_model, llm_calib_mode, llm_imatrix_calibration, llm_imatrix_output_name, llm_imatrix_probe],
         outputs=[llm_log, llm_result_file],
     ).then(carry_over_result, inputs=[llm_result_file], outputs=[llm_quantize_imatrix])
+    llm_target_btn.click(
+        run_llm_target_quantize,
+        inputs=[llm_quantize_input, llm_target_unit, llm_target_value, llm_quantize_imatrix,
+                llm_quantize_tensor_types, llm_quantize_output_name],
+        outputs=[llm_log, llm_result_file],
+    )
     def _persist_card_enabled(enabled):
         _CARD_PREFS["enabled"] = bool(enabled)
         ui_settings.set_setting(APP_DIR, "write_model_card", bool(enabled))

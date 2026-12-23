@@ -412,6 +412,14 @@ this app's), and shells out to its actual tools:
   *our own recipes*, not Unsloth's UD quants (their per-layer recipe is
   unpublished) - use the validate/perplexity step to see whether one
   actually beats a plain size. The input must be the F16/BF16/F32 GGUF.
+- **Target a size** (accordion under step 5): llama.cpp's own
+  `--target-size` / `--target-bpw` picks a type for every tensor to reach a
+  file size (GiB) or bits per weight. It requires an importance matrix, and a
+  llama.cpp from late November 2026 or newer (`Setup` can update it). Tick
+  **--dkl-probe** when generating the matrix (December 2026 or newer) to have
+  tensors scored by measurement instead of an estimate. A target below the
+  smallest possible file is clamped; one as large as the input quantizes
+  nothing. The log says so in both cases.
 - **Merge importance matrices / Unsloth's published matrix** (accordion
   under step 5): `llama-imatrix --in-file a --in-file b` combines matrices
   (statistics are *added*, so a matrix measured on more text outweighs a

@@ -559,7 +559,7 @@ def stream_convert_to_gguf(llamacpp_dir: Path, model_dir: str, output_path: str,
 
 def stream_generate_imatrix(
     llamacpp_dir: Path, model_gguf: str, output_imatrix: str,
-    calibration_file: str | None = None, chunks: int | None = None,
+    calibration_file: str | None = None, chunks: int | None = None, dkl_probe: bool = False,
 ):
     """Runs llama-imatrix: the real tool behind most "imatrix" GGUF quants
     (and the foundation Unsloth's own Dynamic quants are built on) - records
@@ -586,6 +586,67 @@ def stream_generate_imatrix(
     cmd = [str(binary), "-m", model_gguf, "-f", str(calib_path), "-o", output_imatrix]
     if chunks:
         cmd += ["--chunks", str(chunks)]
+    if dkl_probe:
+        if not _help_mentions(binary, "--dkl-probe"):
+            yield ("This llama-imatrix has no --dkl-probe (added December 2026). "
+                   "Update llama.cpp in the Setup section, or untick the probe.\n")
+            yield "__FAIL__:1"
+            return
+        cmd.append("--dkl-probe")
+    r = _ProcResult()
+    yield from _run_streamed(cmd, result=r)
+    yield "__OK__" if r.returncode == 0 else f"__FAIL__:{r.returncode}"
+
+
+def _help_mentions(binary: Path, flag: str) -> bool:
+    """True when `binary --help` lists `flag` (older llama.cpp builds lack the newer options)."""
+    try:
+        r = subprocess.run([str(binary), "--help"], capture_output=True, text=True, timeout=60, errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return flag in (r.stdout or "") + (r.stderr or "")
+
+
+def supports_target_size(llamacpp_dir: Path) -> bool:
+    binary = _quantize_binary(llamacpp_dir)
+    return binary is not None and _help_mentions(binary, "--target-bpw")
+
+
+def stream_quantize_target(
+    llamacpp_dir: Path, input_gguf: str, output_gguf: str, imatrix_file: str,
+    target_size_gib: float | None = None, target_bpw: float | None = None, tensor_type_file: str | None = None,
+):
+    """llama-quantize's own automatic type allocation: it picks a type for every tensor to reach a
+    file size (--target-size) or bits per weight (--target-bpw). It refuses to run without an
+    imatrix; with one made by `llama-imatrix --dkl-probe` it scores tensors by measurement. No quant
+    type argument is passed. Exactly one of target_size_gib / target_bpw must be given."""
+    binary = _quantize_binary(llamacpp_dir)
+    if binary is None:
+        yield "llama-quantize isn't built yet.\n"
+        yield "__FAIL__:1"
+        return
+    if (target_size_gib is None) == (target_bpw is None):
+        yield "Give exactly one target: a size or bits per weight.\n"
+        yield "__FAIL__:1"
+        return
+    if not (imatrix_file or "").strip() or not Path(imatrix_file.strip()).is_file():
+        yield "Target size needs an importance matrix (step 4) - llama-quantize refuses to run without one.\n"
+        yield "__FAIL__:1"
+        return
+    if not _help_mentions(binary, "--target-bpw"):
+        yield ("This llama-quantize has no --target-size/--target-bpw (added November 2026). "
+               "Update llama.cpp in the Setup section.\n")
+        yield "__FAIL__:1"
+        return
+    Path(output_gguf).parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(binary), "--imatrix", imatrix_file.strip()]
+    if (tensor_type_file or "").strip():
+        cmd += ["--tensor-type-file", tensor_type_file.strip()]
+    if target_size_gib is not None:
+        cmd += ["--target-size", f"{target_size_gib:g}g"]      # llama.cpp's "g" is GiB
+    else:
+        cmd += ["--target-bpw", f"{target_bpw:g}"]
+    cmd += [input_gguf, output_gguf]
     r = _ProcResult()
     yield from _run_streamed(cmd, result=r)
     yield "__OK__" if r.returncode == 0 else f"__FAIL__:{r.returncode}"
